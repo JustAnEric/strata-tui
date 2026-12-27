@@ -1,11 +1,26 @@
 use crate::strata::{BenchResult, GpuStats, Health, MemStats, Preset};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Tabs, Wrap,
+    Block, BorderType, Borders, LineGauge, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 use ratatui::Frame;
+
+// Catppuccin Mocha palette (transparent-terminal friendly)
+const TEXT: Color = Color::Rgb(205, 214, 244);
+const SUBTEXT: Color = Color::Rgb(166, 173, 200);
+const DIM: Color = Color::Rgb(108, 112, 134);
+const BORDER: Color = Color::Rgb(88, 91, 112);
+const SURFACE: Color = Color::Rgb(49, 50, 68);
+const GREEN: Color = Color::Rgb(166, 227, 161);
+const RED: Color = Color::Rgb(243, 139, 168);
+const YELLOW: Color = Color::Rgb(249, 226, 175);
+const BLUE: Color = Color::Rgb(137, 180, 250);
+const MAUVE: Color = Color::Rgb(203, 166, 247);
+const PEACH: Color = Color::Rgb(250, 179, 135);
+const TEAL: Color = Color::Rgb(148, 226, 213);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -15,14 +30,6 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub fn index(self) -> usize {
-        match self {
-            Tab::Dashboard => 0,
-            Tab::Chat => 1,
-            Tab::Logs => 2,
-        }
-    }
-
     pub fn next(self) -> Self {
         match self {
             Tab::Dashboard => Tab::Chat,
@@ -66,14 +73,40 @@ impl App {
     }
 }
 
+fn rounded_block(title: &str) -> Block<'_> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(SUBTEXT).add_modifier(Modifier::BOLD),
+        ))
+}
+
+fn keycap(key: &str, label: &str) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(
+            format!(" {key} "),
+            Style::default()
+                .fg(TEXT)
+                .bg(SURFACE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {label}  "), Style::default().fg(DIM)),
+    ]
+}
+
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .margin(1)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
             Constraint::Length(2),
+            Constraint::Min(10),
+            Constraint::Length(3),
         ])
         .split(area);
 
@@ -89,83 +122,127 @@ pub fn draw(f: &mut Frame, app: &App) {
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
-    let titles = ["1 Dashboard", "2 Chat", "3 Logs"]
-        .iter()
-        .map(|t| Line::from(*t))
-        .collect::<Vec<_>>();
-
-    let (state_label, state_color) = if app.health.online && app.health.loaded {
-        ("ONLINE", Color::Green)
+    let (dot_color, state_label) = if app.health.online && app.health.loaded {
+        (GREEN, "online")
     } else if app.busy {
-        ("WORKING", Color::Yellow)
+        (YELLOW, "working")
     } else {
-        ("OFFLINE", Color::Red)
+        (RED, "offline")
     };
 
-    let tabs = Tabs::new(titles)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(
-                    format!(" strata-tui  [{state_label}] "),
-                    Style::default()
-                        .fg(state_color)
-                        .add_modifier(Modifier::BOLD),
-                )),
-        )
-        .select(app.tab.index())
-        .style(Style::default().fg(Color::DarkGray))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
+    let tab_span = |label: &str, active: bool| {
+        if active {
+            Span::styled(
+                format!(" {label} "),
+                Style::default()
+                    .fg(Color::Rgb(30, 30, 46))
+                    .bg(MAUVE)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {label} "), Style::default().fg(DIM))
+        }
+    };
 
-    f.render_widget(tabs, area);
+    let top = Line::from(vec![
+        Span::styled(
+            "strata-tui",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ● ", Style::default().fg(dot_color)),
+        Span::styled(state_label, Style::default().fg(dot_color)),
+        Span::raw("   "),
+        tab_span("1 Dashboard", app.tab == Tab::Dashboard),
+        Span::raw(" "),
+        tab_span("2 Chat", app.tab == Tab::Chat),
+        Span::raw(" "),
+        tab_span("3 Logs", app.tab == Tab::Logs),
+    ]);
+
+    let sep = Line::from(Span::styled(
+        "─".repeat(area.width as usize),
+        Style::default().fg(BORDER),
+    ));
+
+    f.render_widget(Paragraph::new(vec![top, sep]), area);
 }
 
 fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-        .split(area);
+    if area.width < 92 {
+        // Vertical stack for narrow / portrait terminals
+        let preset_h = (app.presets.len().max(1).min(5) + 2) as u16;
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(preset_h),
+                Constraint::Length(7),
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Min(0),
+            ])
+            .split(area);
 
-    // Left: Presets list
+        draw_presets(f, rows[0], app);
+        draw_server_info(f, rows[1], app);
+        draw_telemetry(f, rows[2], app);
+        draw_benchmark(f, rows[3], app);
+    } else {
+        // Side-by-side for wide terminals
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(area);
+
+        draw_presets(f, cols[0], app);
+
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(7),
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Min(0),
+            ])
+            .split(cols[1]);
+
+        draw_server_info(f, right[0], app);
+        draw_telemetry(f, right[1], app);
+        draw_benchmark(f, right[2], app);
+    }
+}
+
+fn draw_presets(f: &mut Frame, area: Rect, app: &App) {
     let items: Vec<ListItem> = if app.presets.is_empty() {
-        vec![ListItem::new("No presets in ~/.config/strata/launch-presets")]
+        vec![ListItem::new(Span::styled(
+            "No presets found in ~/.config/strata/launch-presets",
+            Style::default().fg(DIM),
+        ))]
     } else {
         app.presets
             .iter()
             .map(|p| {
                 let model = p.model.as_deref().unwrap_or("-");
                 let kv = p.kv.as_deref().unwrap_or("-");
-                let line = Line::from(vec![
+                ListItem::new(Line::from(vec![
                     Span::styled(
                         &p.name,
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         format!("  {model} · {} · {kv}", p.ctx_label()),
-                        Style::default().fg(Color::Gray),
+                        Style::default().fg(SUBTEXT),
                     ),
-                ]);
-                ListItem::new(line)
+                ]))
             })
             .collect()
     };
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Presets (j/k) "),
-        )
+        .block(rounded_block("Presets"))
         .highlight_style(
             Style::default()
-                .bg(Color::DarkGray)
-                .fg(Color::Cyan)
+                .bg(SURFACE)
+                .fg(MAUVE)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▸ ");
@@ -174,30 +251,24 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
     if !app.presets.is_empty() {
         state.select(Some(app.selected));
     }
-    f.render_stateful_widget(list, cols[0], &mut state);
+    f.render_stateful_widget(list, area, &mut state);
+}
 
-    // Right: Server info + gauges + benchmark
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(6),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(4),
-        ])
-        .split(cols[1]);
-
+fn draw_server_info(f: &mut Frame, area: Rect, app: &App) {
     let model_str = if app.health.online && !app.health.model.is_empty() {
-        format!("{} (ctx {})", app.health.model, app.health.max_context)
+        format!(
+            "{}  ({}K ctx)",
+            app.health.model,
+            app.health.max_context / 1024
+        )
     } else {
-        "not running".into()
+        "stopped".into()
     };
     let preset_flags = app
         .selected_preset()
         .map(|p| {
             format!(
-                "kv={}  mtp={}  parallel={}  vision={}",
+                "kv: {}  mtp: {}  par: {}  vis: {}",
                 p.kv.as_deref().unwrap_or("-"),
                 p.mtp.as_deref().unwrap_or("-"),
                 p.parallel.unwrap_or(1),
@@ -206,129 +277,181 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
         })
         .unwrap_or_default();
 
-    let info_lines = vec![
+    let gpu_line = match &app.gpu {
+        Some(g) => format!(
+            "{} · {}°C · {:.0}W · {}% · {} MHz",
+            g.name.replace("NVIDIA GeForce ", ""),
+            g.temp_c,
+            g.power_w,
+            g.util_pct,
+            g.sm_mhz
+        ),
+        None => "no NVIDIA GPU detected".into(),
+    };
+
+    let lines = vec![
         Line::from(vec![
-            Span::styled("Endpoint: ", Style::default().fg(Color::Gray)),
-            Span::styled(format!("{}/v1", app.base_url()), Style::default().fg(Color::Cyan)),
+            Span::styled("endpoint  ", Style::default().fg(DIM)),
+            Span::styled(format!("{}/v1", app.base_url()), Style::default().fg(BLUE)),
         ]),
         Line::from(vec![
-            Span::styled("Loaded:   ", Style::default().fg(Color::Gray)),
-            Span::raw(model_str),
+            Span::styled("model     ", Style::default().fg(DIM)),
+            Span::styled(model_str, Style::default().fg(TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Flags:    ", Style::default().fg(Color::Gray)),
-            Span::raw(preset_flags),
+            Span::styled("flags     ", Style::default().fg(DIM)),
+            Span::styled(preset_flags, Style::default().fg(SUBTEXT)),
         ]),
         Line::from(vec![
-            Span::styled("GPU:      ", Style::default().fg(Color::Gray)),
-            Span::raw(match &app.gpu {
-                Some(g) => format!(
-                    "{} · {}°C · {:.0}W · {}% · {} MHz",
-                    g.name.replace("NVIDIA GeForce ", ""),
-                    g.temp_c,
-                    g.power_w,
-                    g.util_pct,
-                    g.sm_mhz
-                ),
-                None => "not detected".into(),
-            }),
+            Span::styled("gpu       ", Style::default().fg(DIM)),
+            Span::styled(gpu_line, Style::default().fg(TEAL)),
         ]),
     ];
 
     f.render_widget(
-        Paragraph::new(info_lines)
-            .block(Block::default().borders(Borders::ALL).title(" Server "))
+        Paragraph::new(lines)
+            .block(rounded_block("Server"))
             .wrap(Wrap { trim: true }),
-        right[0],
+        area,
     );
+}
 
-    // VRAM gauge
-    let (vram_ratio, vram_label) = match &app.gpu {
-        Some(g) if g.mem_total_mib > 0 => (
-            (g.mem_used_mib as f64 / g.mem_total_mib as f64).clamp(0.0, 1.0),
-            format!("{} / {} MiB", g.mem_used_mib, g.mem_total_mib),
-        ),
+fn draw_telemetry(f: &mut Frame, area: Rect, app: &App) {
+    let block = rounded_block("Memory");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(2),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let (vram_ratio, vram_text) = match &app.gpu {
+        Some(g) if g.mem_total_mib > 0 => {
+            let r = (g.mem_used_mib as f64 / g.mem_total_mib as f64).clamp(0.0, 1.0);
+            (
+                r,
+                format!(
+                    "{} / {} MiB  ({:.0}%)",
+                    g.mem_used_mib,
+                    g.mem_total_mib,
+                    r * 100.0
+                ),
+            )
+        }
         _ => (0.0, "n/a".into()),
     };
-    f.render_widget(
-        Gauge::default()
-            .block(Block::default().borders(Borders::ALL).title(" VRAM "))
-            .gauge_style(Style::default().fg(Color::Magenta))
-            .ratio(vram_ratio)
-            .label(vram_label),
-        right[1],
-    );
+    render_metric_row(f, rows[0], "VRAM", &vram_text, vram_ratio, MAUVE);
 
-    // RAM gauge
     let ram_ratio = if app.mem.total_mib > 0 {
         (app.mem.used_mib as f64 / app.mem.total_mib as f64).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    f.render_widget(
-        Gauge::default()
-            .block(Block::default().borders(Borders::ALL).title(" RAM "))
-            .gauge_style(Style::default().fg(Color::Blue))
-            .ratio(ram_ratio)
-            .label(format!(
-                "{:.1} / {:.1} GiB",
-                app.mem.used_mib as f64 / 1024.0,
-                app.mem.total_mib as f64 / 1024.0
-            )),
-        right[2],
+    render_metric_row(
+        f,
+        rows[1],
+        "RAM",
+        &format!(
+            "{:.1} / {:.1} GiB  ({:.0}%)",
+            app.mem.used_mib as f64 / 1024.0,
+            app.mem.total_mib as f64 / 1024.0,
+            ram_ratio * 100.0
+        ),
+        ram_ratio,
+        BLUE,
     );
 
-    // Swap gauge
     let swap_ratio = if app.mem.swap_total_mib > 0 {
         (app.mem.swap_used_mib as f64 / app.mem.swap_total_mib as f64).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    f.render_widget(
-        Gauge::default()
-            .block(Block::default().borders(Borders::ALL).title(" Swap "))
-            .gauge_style(Style::default().fg(Color::Yellow))
-            .ratio(swap_ratio)
-            .label(format!(
-                "{:.1} / {:.1} GiB",
-                app.mem.swap_used_mib as f64 / 1024.0,
-                app.mem.swap_total_mib as f64 / 1024.0
-            )),
-        right[3],
+    render_metric_row(
+        f,
+        rows[2],
+        "Swap",
+        &format!(
+            "{:.1} / {:.1} GiB  ({:.0}%)",
+            app.mem.swap_used_mib as f64 / 1024.0,
+            app.mem.swap_total_mib as f64 / 1024.0,
+            swap_ratio * 100.0
+        ),
+        swap_ratio,
+        PEACH,
     );
+}
 
-    // Last benchmark
-    let bench_lines = match &app.last_bench {
+fn render_metric_row(f: &mut Frame, area: Rect, label: &str, value: &str, ratio: f64, color: Color) {
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+
+    let pad = (split[0].width as usize).saturating_sub(label.len() + value.len());
+    let header = Line::from(vec![
+        Span::styled(
+            label,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(value, Style::default().fg(SUBTEXT)),
+    ]);
+    f.render_widget(Paragraph::new(header), split[0]);
+
+    let gauge = LineGauge::default()
+        .filled_style(Style::default().fg(color))
+        .unfilled_style(Style::default().fg(SURFACE))
+        .line_set(symbols::line::THICK)
+        .ratio(ratio)
+        .label("");
+    f.render_widget(gauge, split[1]);
+}
+
+fn draw_benchmark(f: &mut Frame, area: Rect, app: &App) {
+    let lines = match &app.last_bench {
         Some(b) => vec![
             Line::from(vec![
-                Span::styled("Decode:  ", Style::default().fg(Color::Gray)),
+                Span::styled("decode   ", Style::default().fg(DIM)),
                 Span::styled(
                     format!("{:.1} tok/s", b.decode_tps),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("  ({} tokens)", b.tokens)),
+                Span::styled(format!("  ({} tokens)", b.tokens), Style::default().fg(SUBTEXT)),
             ]),
             Line::from(vec![
-                Span::styled("Prefill: ", Style::default().fg(Color::Gray)),
-                Span::raw(format!("{:.1} tok/s  (TTFT {:.0} ms)", b.prefill_tps, b.ttft_ms)),
+                Span::styled("prefill  ", Style::default().fg(DIM)),
+                Span::styled(
+                    format!("{:.1} tok/s  (TTFT {:.0} ms)", b.prefill_tps, b.ttft_ms),
+                    Style::default().fg(TEXT),
+                ),
             ]),
             Line::from(vec![
-                Span::styled("Drafts:  ", Style::default().fg(Color::Gray)),
-                Span::raw(format!("{}/{} accepted", b.draft_acc, b.draft_n)),
+                Span::styled("drafts   ", Style::default().fg(DIM)),
+                Span::styled(
+                    format!("{}/{} accepted", b.draft_acc, b.draft_n),
+                    Style::default().fg(SUBTEXT),
+                ),
             ]),
         ],
-        None => vec![Line::from(Span::styled(
-            "Press b to run a 256-token benchmark.",
-            Style::default().fg(Color::DarkGray),
-        ))],
+        None => vec![
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Press ", Style::default().fg(DIM)),
+                Span::styled(" b ", Style::default().fg(TEXT).bg(SURFACE)),
+                Span::styled(
+                    " to run a 256-token speed check.",
+                    Style::default().fg(DIM),
+                ),
+            ]),
+        ],
     };
-    f.render_widget(
-        Paragraph::new(bench_lines)
-            .block(Block::default().borders(Borders::ALL).title(" Benchmark ")),
-        right[4],
-    );
+
+    f.render_widget(Paragraph::new(lines).block(rounded_block("Benchmark")), area);
 }
 
 fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
@@ -339,54 +462,68 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
 
     let mut lines: Vec<Line> = Vec::new();
     if app.messages.is_empty() {
+        lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Type a prompt and hit Enter. Ctrl+T toggles thinking. Ctrl+L clears.",
-            Style::default().fg(Color::DarkGray),
+            "Type a prompt below and press Enter.",
+            Style::default().fg(DIM),
         )));
     } else {
         for (role, content) in &app.messages {
             let (tag, color) = if role == "user" {
-                ("you", Color::Cyan)
+                ("you", BLUE)
             } else {
-                ("strata", Color::Green)
+                ("strata", GREEN)
             };
             lines.push(Line::from(Span::styled(
-                format!("{tag}:"),
+                format!("▸ {tag}"),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             )));
             for l in content.lines() {
-                lines.push(Line::from(Span::raw(l.to_string())));
+                lines.push(Line::from(Span::styled(
+                    format!("  {l}"),
+                    Style::default().fg(TEXT),
+                )));
             }
             lines.push(Line::from(""));
         }
     }
 
     let tps_badge = match app.last_chat_tps {
-        Some(tps) if tps > 0.0 => format!(" {tps:.1} tok/s "),
+        Some(tps) if tps > 0.0 => format!(" · {tps:.1} tok/s"),
         _ => String::new(),
     };
-    let think_badge = if app.chat_thinking { "think:on" } else { "think:off" };
-    let title = format!(" Chat [{think_badge}]{tps_badge}");
+    let think_badge = if app.chat_thinking {
+        "think:on"
+    } else {
+        "think:off"
+    };
+    let title = format!("Chat · {think_badge}{tps_badge}");
 
-    let chat_box = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .wrap(Wrap { trim: false })
-        .scroll((app.chat_scroll, 0));
-    f.render_widget(chat_box, rows[0]);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(rounded_block(&title))
+            .wrap(Wrap { trim: false })
+            .scroll((app.chat_scroll, 0)),
+        rows[0],
+    );
 
     let prompt_title = if app.chat_streaming {
-        " Streaming... "
+        "Streaming..."
     } else {
-        " Prompt (Enter to send) "
+        "Prompt"
     };
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(MAUVE))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" {prompt_title} "),
+            Style::default().fg(MAUVE).add_modifier(Modifier::BOLD),
+        ));
     f.render_widget(
-        Paragraph::new(app.input.as_str())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(prompt_title),
-            )
+        Paragraph::new(Span::styled(app.input.as_str(), Style::default().fg(TEXT)))
+            .block(input_block)
             .wrap(Wrap { trim: false }),
         rows[1],
     );
@@ -397,37 +534,63 @@ fn draw_logs(f: &mut Frame, area: Rect, app: &App) {
         .selected_preset()
         .map(|p| {
             let mode = if app.log_follow { "follow" } else { "paused" };
-            format!(" Logs: {} [{mode}] ", p.log_path().display())
+            format!("Logs · {mode} · {}", p.file_stem)
         })
-        .unwrap_or_else(|| " Logs ".into());
+        .unwrap_or_else(|| "Logs".into());
 
     let lines: Vec<Line> = app
         .logs
         .iter()
-        .map(|l| Line::from(l.as_str()))
+        .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(SUBTEXT))))
         .collect();
 
-    let para = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .wrap(Wrap { trim: false })
-        .scroll((app.log_scroll, 0));
-    f.render_widget(para, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(rounded_block(&title))
+            .wrap(Wrap { trim: false })
+            .scroll((app.log_scroll, 0)),
+        area,
+    );
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
-    let hints = match app.tab {
-        Tab::Dashboard => "s start  x stop  r restart  b bench  c chat  l logs  Tab switch  q quit",
-        Tab::Chat => "Enter send  Ctrl+T thinking  Ctrl+L clear  Esc dashboard  Tab switch",
-        Tab::Logs => "j/k scroll  G follow  Esc dashboard  Tab switch  q quit",
-    };
-    let status_color = if app.status_ok {
-        Color::Green
-    } else {
-        Color::Red
-    };
+    let status_color = if app.status_ok { GREEN } else { RED };
+    let mut keys: Vec<Span> = Vec::new();
+    match app.tab {
+        Tab::Dashboard => {
+            for (k, l) in [
+                ("s", "start"),
+                ("x", "stop"),
+                ("r", "restart"),
+                ("b", "bench"),
+                ("c", "chat"),
+                ("l", "logs"),
+                ("q", "quit"),
+            ] {
+                keys.extend(keycap(k, l));
+            }
+        }
+        Tab::Chat => {
+            for (k, l) in [
+                ("Enter", "send"),
+                ("^T", "think"),
+                ("^L", "clear"),
+                ("Esc", "back"),
+            ] {
+                keys.extend(keycap(k, l));
+            }
+        }
+        Tab::Logs => {
+            for (k, l) in [("j/k", "scroll"), ("G", "follow"), ("Esc", "back"), ("q", "quit")] {
+                keys.extend(keycap(k, l));
+            }
+        }
+    }
+
     let lines = vec![
         Line::from(Span::styled(&app.status, Style::default().fg(status_color))),
-        Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
+        Line::from(""),
+        Line::from(keys),
     ];
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
