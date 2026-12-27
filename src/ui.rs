@@ -1,10 +1,12 @@
-use crate::strata::{BenchResult, GpuStats, Health, MemStats, Preset};
+use crate::chats::ChatSession;
+use crate::strata::{BenchResult, EngineTelemetry, GpuStats, Health, MemStats, Preset};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, LineGauge, List, ListItem, ListState, Padding, Paragraph, Wrap,
+    Block, BorderType, Borders, LineGauge, List, ListItem, ListState, Padding, Paragraph,
+    Sparkline, Wrap,
 };
 use ratatui::Frame;
 
@@ -26,6 +28,7 @@ const TEAL: Color = Color::Rgb(148, 226, 213);
 pub enum Tab {
     Dashboard,
     Chat,
+    Monitor,
     Logs,
 }
 
@@ -33,7 +36,8 @@ impl Tab {
     pub fn next(self) -> Self {
         match self {
             Tab::Dashboard => Tab::Chat,
-            Tab::Chat => Tab::Logs,
+            Tab::Chat => Tab::Monitor,
+            Tab::Monitor => Tab::Logs,
             Tab::Logs => Tab::Dashboard,
         }
     }
@@ -46,6 +50,10 @@ pub struct App {
     pub health: Health,
     pub gpu: Option<GpuStats>,
     pub mem: MemStats,
+    pub telemetry: EngineTelemetry,
+    pub gpu_hist: Vec<u64>,
+    pub vram_hist: Vec<u64>,
+    pub ram_hist: Vec<u64>,
     pub logs: Vec<String>,
     pub log_scroll: u16,
     pub log_follow: bool,
@@ -53,7 +61,11 @@ pub struct App {
     pub status_ok: bool,
     pub busy: bool,
     pub last_bench: Option<BenchResult>,
-    pub messages: Vec<(String, String)>,
+    // Multi-chat sessions
+    pub sessions: Vec<ChatSession>,
+    pub active_session: ChatSession,
+    pub show_sessions: bool,
+    pub session_selected: usize,
     pub input: String,
     pub chat_streaming: bool,
     pub chat_thinking: bool,
@@ -115,6 +127,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     match app.tab {
         Tab::Dashboard => draw_dashboard(f, chunks[1], app),
         Tab::Chat => draw_chat(f, chunks[1], app),
+        Tab::Monitor => draw_monitor(f, chunks[1], app),
         Tab::Logs => draw_logs(f, chunks[1], app),
     }
 
@@ -144,19 +157,25 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         }
     };
 
+    let narrow = area.width < 68;
+    let t1 = if narrow { "1 Dash" } else { "1 Dashboard" };
+    let t3 = if narrow { "3 Mon" } else { "3 Monitor" };
+
     let top = Line::from(vec![
         Span::styled(
             "strata-tui",
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ● ", Style::default().fg(dot_color)),
+        Span::styled(" ● ", Style::default().fg(dot_color)),
         Span::styled(state_label, Style::default().fg(dot_color)),
-        Span::raw("   "),
-        tab_span("1 Dashboard", app.tab == Tab::Dashboard),
+        Span::raw("  "),
+        tab_span(t1, app.tab == Tab::Dashboard),
         Span::raw(" "),
         tab_span("2 Chat", app.tab == Tab::Chat),
         Span::raw(" "),
-        tab_span("3 Logs", app.tab == Tab::Logs),
+        tab_span(t3, app.tab == Tab::Monitor),
+        Span::raw(" "),
+        tab_span("4 Logs", app.tab == Tab::Logs),
     ]);
 
     let sep = Line::from(Span::styled(
@@ -169,7 +188,6 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
     if area.width < 92 {
-        // Vertical stack for narrow / portrait terminals
         let preset_h = (app.presets.len().max(1).min(5) + 2) as u16;
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -187,7 +205,6 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
         draw_telemetry(f, rows[2], app);
         draw_benchmark(f, rows[3], app);
     } else {
-        // Side-by-side for wide terminals
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
@@ -268,24 +285,29 @@ fn draw_server_info(f: &mut Frame, area: Rect, app: &App) {
         .selected_preset()
         .map(|p| {
             format!(
-                "kv: {}  mtp: {}  par: {}  vis: {}",
+                "ctx: {} [C]  kv: {} [K]  vis: {} [V]  mtp: {}",
+                p.ctx_label(),
                 p.kv.as_deref().unwrap_or("-"),
-                p.mtp.as_deref().unwrap_or("-"),
-                p.parallel.unwrap_or(1),
                 p.vision.as_deref().unwrap_or("-"),
+                p.mtp.as_deref().unwrap_or("-"),
             )
         })
         .unwrap_or_default();
 
     let gpu_line = match &app.gpu {
-        Some(g) => format!(
-            "{} · {}°C · {:.0}W · {}% · {} MHz",
-            g.name.replace("NVIDIA GeForce ", ""),
-            g.temp_c,
-            g.power_w,
-            g.util_pct,
-            g.sm_mhz
-        ),
+        Some(g) => {
+            let temp = g
+                .temp_c
+                .map(|t| format!("{t}°C"))
+                .unwrap_or_else(|| "—".into());
+            format!(
+                "{} · {temp} · {:.0}W · {}% · {} MHz",
+                g.name.replace("NVIDIA GeForce ", ""),
+                g.power_w,
+                g.util_pct,
+                g.sm_mhz
+            )
+        }
         None => "no NVIDIA GPU detected".into(),
     };
 
@@ -421,7 +443,10 @@ fn draw_benchmark(f: &mut Frame, area: Rect, app: &App) {
                     format!("{:.1} tok/s", b.decode_tps),
                     Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("  ({} tokens)", b.tokens), Style::default().fg(SUBTEXT)),
+                Span::styled(
+                    format!("  ({} tokens)", b.tokens),
+                    Style::default().fg(SUBTEXT),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("prefill  ", Style::default().fg(DIM)),
@@ -443,10 +468,7 @@ fn draw_benchmark(f: &mut Frame, area: Rect, app: &App) {
             Line::from(vec![
                 Span::styled("Press ", Style::default().fg(DIM)),
                 Span::styled(" b ", Style::default().fg(TEXT).bg(SURFACE)),
-                Span::styled(
-                    " to run a 256-token speed check.",
-                    Style::default().fg(DIM),
-                ),
+                Span::styled(" to run a 256-token speed check.", Style::default().fg(DIM)),
             ]),
         ],
     };
@@ -454,21 +476,193 @@ fn draw_benchmark(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines).block(rounded_block("Benchmark")), area);
 }
 
+fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(8),
+            Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(8),
+            Constraint::Min(0),
+        ])
+        .split(area);
+
+    let t = &app.telemetry;
+    let hit = t
+        .hit_rate_pct
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "—".into());
+    let pcie = t
+        .pcie_gb_s
+        .map(|v| format!("{v:.1} GB/s"))
+        .unwrap_or_else(|| "—".into());
+    let cpu = t
+        .cpu_pool_gb_s
+        .map(|v| format!("{v:.1} GB/s"))
+        .unwrap_or_else(|| "—".into());
+    let last_dec = t
+        .last_decode_tps
+        .map(|v| format!("{v:.1} tok/s"))
+        .unwrap_or_else(|| "—".into());
+    let last_pre = t
+        .last_prompt_tps
+        .map(|v| format!("{v:.1} tok/s"))
+        .unwrap_or_else(|| "—".into());
+
+    let engine_lines = vec![
+        Line::from(vec![
+            Span::styled("experts   ", Style::default().fg(DIM)),
+            Span::styled(
+                if t.expert_slots.is_empty() {
+                    "—"
+                } else {
+                    &t.expert_slots
+                },
+                Style::default().fg(TEXT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("hit rate  ", Style::default().fg(DIM)),
+            Span::styled(hit, Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
+            Span::styled("   conv cache  ", Style::default().fg(DIM)),
+            Span::styled(
+                if t.conv_cache.is_empty() {
+                    "—"
+                } else {
+                    &t.conv_cache
+                },
+                Style::default().fg(SUBTEXT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("bandwidth ", Style::default().fg(DIM)),
+            Span::styled(format!("PCIe {pcie}  ·  CPU {cpu}"), Style::default().fg(TEAL)),
+        ]),
+        Line::from(vec![
+            Span::styled("pcie_frac ", Style::default().fg(DIM)),
+            Span::styled(
+                if t.pcie_frac.is_empty() {
+                    "—"
+                } else {
+                    &t.pcie_frac
+                },
+                Style::default().fg(SUBTEXT),
+            ),
+            Span::styled("   drafts  ", Style::default().fg(DIM)),
+            Span::styled(
+                if t.last_drafts.is_empty() {
+                    "—"
+                } else {
+                    &t.last_drafts
+                },
+                Style::default().fg(SUBTEXT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("last req  ", Style::default().fg(DIM)),
+            Span::styled(
+                format!("{last_dec} decode  ·  {last_pre} prefill"),
+                Style::default().fg(BLUE),
+            ),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(engine_lines).block(rounded_block("Engine Telemetry")),
+        rows[0],
+    );
+
+    let gpu_cur = app.gpu.as_ref().map(|g| g.util_pct).unwrap_or(0);
+    f.render_widget(
+        Sparkline::default()
+            .block(rounded_block(&format!("GPU Util ({gpu_cur}%)")))
+            .data(&app.gpu_hist)
+            .max(100)
+            .style(Style::default().fg(GREEN)),
+        rows[1],
+    );
+
+    let vram_pct = app
+        .gpu
+        .as_ref()
+        .filter(|g| g.mem_total_mib > 0)
+        .map(|g| g.mem_used_mib * 100 / g.mem_total_mib)
+        .unwrap_or(0);
+    f.render_widget(
+        Sparkline::default()
+            .block(rounded_block(&format!("VRAM ({vram_pct}%)")))
+            .data(&app.vram_hist)
+            .max(100)
+            .style(Style::default().fg(MAUVE)),
+        rows[2],
+    );
+
+    let ram_pct = if app.mem.total_mib > 0 {
+        app.mem.used_mib * 100 / app.mem.total_mib
+    } else {
+        0
+    };
+    f.render_widget(
+        Sparkline::default()
+            .block(rounded_block(&format!("RAM ({ram_pct}%)")))
+            .data(&app.ram_hist)
+            .max(100)
+            .style(Style::default().fg(BLUE)),
+        rows[3],
+    );
+
+    let connect_lines = vec![
+        Line::from(vec![
+            Span::styled("OpenAI     ", Style::default().fg(DIM)),
+            Span::styled(format!("{}/v1", app.base_url()), Style::default().fg(BLUE)),
+        ]),
+        Line::from(vec![
+            Span::styled("Anthropic  ", Style::default().fg(DIM)),
+            Span::styled(app.base_url(), Style::default().fg(BLUE)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Connect apps:  ", Style::default().fg(DIM)),
+            Span::styled("strata connect opencode --write", Style::default().fg(SUBTEXT)),
+        ]),
+        Line::from(vec![
+            Span::styled("               ", Style::default().fg(DIM)),
+            Span::styled("strata connect claude-code | codex | openclaw", Style::default().fg(DIM)),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(connect_lines)
+            .block(rounded_block("Endpoints & Connect"))
+            .wrap(Wrap { trim: true }),
+        rows[4],
+    );
+}
+
 fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
+    if app.show_sessions {
+        draw_sessions_picker(f, area, app);
+        return;
+    }
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(3)])
         .split(area);
 
     let mut lines: Vec<Line> = Vec::new();
-    if app.messages.is_empty() {
+    if app.active_session.messages.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Type a prompt below and press Enter.",
             Style::default().fg(DIM),
         )));
+        lines.push(Line::from(Span::styled(
+            "Chats auto-save. Ctrl+O opens saved chats, Ctrl+N starts a new one.",
+            Style::default().fg(DIM),
+        )));
     } else {
-        for (role, content) in &app.messages {
+        for (role, content) in &app.active_session.messages {
             let (tag, color) = if role == "user" {
                 ("you", BLUE)
             } else {
@@ -501,7 +695,11 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
     } else {
         "think:off"
     };
-    let title = format!("Chat · {think_badge}{tps_badge}");
+    let saved_count = app.sessions.len();
+    let title = format!(
+        "{} · {think_badge}{tps_badge} ({saved_count} saved)",
+        app.active_session.title
+    );
 
     f.render_widget(
         Paragraph::new(lines)
@@ -542,6 +740,51 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+fn draw_sessions_picker(f: &mut Frame, area: Rect, app: &App) {
+    let items: Vec<ListItem> = if app.sessions.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No saved chats yet. Start chatting and they save automatically.",
+            Style::default().fg(DIM),
+        ))]
+    } else {
+        app.sessions
+            .iter()
+            .map(|s| {
+                let n = s.messages.len();
+                let is_cur = s.id == app.active_session.id;
+                let marker = if is_cur { "● " } else { "  " };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        marker,
+                        Style::default().fg(if is_cur { GREEN } else { DIM }),
+                    ),
+                    Span::styled(
+                        &s.title,
+                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("  ({n} msgs)"), Style::default().fg(DIM)),
+                ]))
+            })
+            .collect()
+    };
+
+    let list = List::new(items)
+        .block(rounded_block("Saved Chats  (Enter open · d delete · Esc close)"))
+        .highlight_style(
+            Style::default()
+                .bg(SURFACE)
+                .fg(MAUVE)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+
+    let mut state = ListState::default();
+    if !app.sessions.is_empty() {
+        state.select(Some(app.session_selected));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_logs(f: &mut Frame, area: Rect, app: &App) {
     let title = app
         .selected_preset()
@@ -575,10 +818,22 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("s", "start"),
                 ("x", "stop"),
                 ("r", "restart"),
+                ("t", "tune"),
                 ("b", "bench"),
                 ("c", "chat"),
-                ("l", "logs"),
+                ("m", "mon"),
                 ("q", "quit"),
+            ] {
+                keys.extend(keycap(k, l));
+            }
+        }
+        Tab::Chat if app.show_sessions => {
+            for (k, l) in [
+                ("j/k", "move"),
+                ("Enter", "open"),
+                ("d", "delete"),
+                ("n", "new"),
+                ("Esc", "back"),
             ] {
                 keys.extend(keycap(k, l));
             }
@@ -586,10 +841,17 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Tab::Chat => {
             for (k, l) in [
                 ("Enter", "send"),
+                ("^N", "new"),
+                ("^O", "chats"),
                 ("^T", "think"),
                 ("^L", "clear"),
                 ("Esc", "back"),
             ] {
+                keys.extend(keycap(k, l));
+            }
+        }
+        Tab::Monitor => {
+            for (k, l) in [("b", "bench"), ("l", "logs"), ("c", "chat"), ("q", "quit")] {
                 keys.extend(keycap(k, l));
             }
         }
@@ -641,7 +903,6 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
             continue;
         }
 
-        // Headings
         if let Some(h) = trimmed
             .strip_prefix("### ")
             .or_else(|| trimmed.strip_prefix("## "))
@@ -654,7 +915,6 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
             continue;
         }
 
-        // Bullet lists
         if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -684,20 +944,15 @@ fn parse_inline(input: &str, base: Style) -> Vec<Span<'static>> {
     };
 
     while i < chars.len() {
-        // Inline code: `...`
         if chars[i] == '`' {
             if let Some(end) = chars[i + 1..].iter().position(|&c| c == '`') {
                 flush(&mut buf, &mut spans, base);
                 let inner: String = chars[i + 1..i + 1 + end].iter().collect();
-                spans.push(Span::styled(
-                    inner,
-                    Style::default().fg(TEAL).bg(SURFACE),
-                ));
+                spans.push(Span::styled(inner, Style::default().fg(TEAL).bg(SURFACE)));
                 i += end + 2;
                 continue;
             }
         }
-        // Bold: **...** or __...__
         if i + 1 < chars.len()
             && ((chars[i] == '*' && chars[i + 1] == '*')
                 || (chars[i] == '_' && chars[i + 1] == '_'))
@@ -718,7 +973,6 @@ fn parse_inline(input: &str, base: Style) -> Vec<Span<'static>> {
                 continue;
             }
         }
-        // Italic: *...*
         if chars[i] == '*' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
             if let Some(end) = chars[i + 1..].iter().position(|&c| c == '*') {
                 if end > 0 && !chars[i + end].is_whitespace() {

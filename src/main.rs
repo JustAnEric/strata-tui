@@ -1,6 +1,8 @@
+mod chats;
 mod strata;
 mod ui;
 
+use chats::ChatSession;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -12,8 +14,17 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use strata::{WorkerEvent, load_presets};
+use strata::{load_presets, WorkerEvent};
 use ui::{App, Tab};
+
+const HIST_CAP: usize = 80;
+
+fn push_hist(hist: &mut Vec<u64>, val: u64) {
+    if hist.len() >= HIST_CAP {
+        hist.remove(0);
+    }
+    hist.push(val);
+}
 
 fn main() -> io::Result<()> {
     let presets = load_presets();
@@ -29,6 +40,9 @@ fn main() -> io::Result<()> {
     let (tx, rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = mpsc::channel();
     spawn_pollers(tx.clone(), shared_url.clone(), shared_log.clone());
 
+    let sessions = chats::load_all();
+    let active_session = ChatSession::new();
+
     let mut app = App {
         tab: Tab::Dashboard,
         presets,
@@ -36,6 +50,10 @@ fn main() -> io::Result<()> {
         health: Default::default(),
         gpu: None,
         mem: Default::default(),
+        telemetry: Default::default(),
+        gpu_hist: Vec::with_capacity(HIST_CAP),
+        vram_hist: Vec::with_capacity(HIST_CAP),
+        ram_hist: Vec::with_capacity(HIST_CAP),
         logs: vec!["Loading log...".into()],
         log_scroll: 0,
         log_follow: true,
@@ -43,7 +61,10 @@ fn main() -> io::Result<()> {
         status_ok: true,
         busy: false,
         last_bench: None,
-        messages: Vec::new(),
+        sessions,
+        active_session,
+        show_sessions: false,
+        session_selected: 0,
         input: String::new(),
         chat_streaming: false,
         chat_thinking: false,
@@ -71,7 +92,6 @@ fn spawn_pollers(
     shared_url: Arc<Mutex<String>>,
     shared_log: Arc<Mutex<Option<std::path::PathBuf>>>,
 ) {
-    // Health + RAM poller (1s)
     let tx_sys = tx.clone();
     std::thread::spawn(move || loop {
         let url = shared_url.lock().unwrap().clone();
@@ -80,18 +100,17 @@ fn spawn_pollers(
         std::thread::sleep(Duration::from_millis(1000));
     });
 
-    // GPU poller (1.5s)
     let tx_gpu = tx.clone();
     std::thread::spawn(move || loop {
         let _ = tx_gpu.send(WorkerEvent::Gpu(strata::read_gpu_stats()));
         std::thread::sleep(Duration::from_millis(1500));
     });
 
-    // Log tail poller (0.7s)
     std::thread::spawn(move || loop {
         let path = shared_log.lock().unwrap().clone();
         if let Some(p) = path {
-            let _ = tx.send(WorkerEvent::Logs(strata::tail_log(&p, 200)));
+            let (lines, tel) = strata::tail_log_with_telemetry(&p, 200);
+            let _ = tx.send(WorkerEvent::Logs(lines, tel));
         }
         std::thread::sleep(Duration::from_millis(700));
     });
@@ -106,6 +125,15 @@ fn sync_selected_targets(
     *shared_log.lock().unwrap() = app.selected_preset().map(|p| p.log_path());
 }
 
+fn persist_active_session(app: &mut App) {
+    if app.active_session.messages.is_empty() {
+        return;
+    }
+    app.active_session.touch();
+    chats::save(&app.active_session);
+    app.sessions = chats::load_all();
+}
+
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -115,7 +143,6 @@ fn run_loop(
     shared_log: Arc<Mutex<Option<std::path::PathBuf>>>,
 ) -> io::Result<()> {
     loop {
-        // Drain background updates
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 WorkerEvent::Status(msg) => {
@@ -142,13 +169,13 @@ fn run_loop(
                     app.status = e;
                 }
                 WorkerEvent::ChatChunk(text) => {
-                    if let Some((role, body)) = app.messages.last_mut() {
+                    if let Some((role, body)) = app.active_session.messages.last_mut() {
                         if role == "assistant" {
                             body.push_str(&text);
                         }
                     }
-                    // Auto-scroll to keep latest lines visible
                     let total_lines: usize = app
+                        .active_session
                         .messages
                         .iter()
                         .map(|(_, b)| b.lines().count() + 2)
@@ -170,14 +197,32 @@ fn run_loop(
                         app.last_chat_tps = Some(decode_tps);
                         app.status_ok = true;
                         app.status = format!("Reply done ({tokens} chunks, {decode_tps:.1} tok/s).");
+                        persist_active_session(app);
                     }
                 }
                 WorkerEvent::Health(h) => app.health = h,
-                WorkerEvent::Gpu(g) => app.gpu = g,
-                WorkerEvent::Mem(m) => app.mem = m,
-                WorkerEvent::Logs(lines) => {
+                WorkerEvent::Gpu(g) => {
+                    if let Some(ref stats) = g {
+                        push_hist(&mut app.gpu_hist, stats.util_pct as u64);
+                        if stats.mem_total_mib > 0 {
+                            push_hist(
+                                &mut app.vram_hist,
+                                stats.mem_used_mib * 100 / stats.mem_total_mib,
+                            );
+                        }
+                    }
+                    app.gpu = g;
+                }
+                WorkerEvent::Mem(m) => {
+                    if m.total_mib > 0 {
+                        push_hist(&mut app.ram_hist, m.used_mib * 100 / m.total_mib);
+                    }
+                    app.mem = m;
+                }
+                WorkerEvent::Logs(lines, tel) => {
                     let len = lines.len() as u16;
                     app.logs = lines;
+                    app.telemetry = tel;
                     if app.log_follow {
                         app.log_scroll = len.saturating_sub(24);
                     }
@@ -193,7 +238,8 @@ fn run_loop(
         let Event::Key(key) = event::read()? else {
             continue;
         };
-        // Global Ctrl+C quit (handle raw 0x03 and case variations across terminals)
+
+        // Global Ctrl+C quit
         if (key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')))
             || key.code == KeyCode::Char('\x03')
@@ -206,6 +252,11 @@ fn run_loop(
 
         match app.tab {
             Tab::Chat => handle_chat_key(app, key.code, key.modifiers, &tx),
+            Tab::Monitor => {
+                if handle_monitor_key(app, key.code, &tx) {
+                    break;
+                }
+            }
             Tab::Logs => {
                 if handle_logs_key(app, key.code) {
                     break;
@@ -233,7 +284,8 @@ fn handle_dashboard_key(
         KeyCode::Tab => app.tab = app.tab.next(),
         KeyCode::Char('1') => app.tab = Tab::Dashboard,
         KeyCode::Char('2') | KeyCode::Char('c') => app.tab = Tab::Chat,
-        KeyCode::Char('3') | KeyCode::Char('l') => {
+        KeyCode::Char('3') | KeyCode::Char('m') => app.tab = Tab::Monitor,
+        KeyCode::Char('4') | KeyCode::Char('l') => {
             app.log_follow = true;
             app.tab = Tab::Logs;
         }
@@ -249,6 +301,9 @@ fn handle_dashboard_key(
                 sync_selected_targets(app, shared_url, shared_log);
             }
         }
+        KeyCode::Char('C') => cycle_selected(app, "context"),
+        KeyCode::Char('K') => cycle_selected(app, "kv"),
+        KeyCode::Char('V') => cycle_selected(app, "vision"),
         KeyCode::Char('s') if !app.busy => {
             if let Some(name) = app.selected_preset().map(|p| p.name.clone()) {
                 app.busy = true;
@@ -267,6 +322,12 @@ fn handle_dashboard_key(
                 strata::spawn_strata_action(tx.clone(), "restart", name);
             }
         }
+        KeyCode::Char('t') if !app.busy => {
+            if let Some(name) = app.selected_preset().map(|p| p.name.clone()) {
+                app.busy = true;
+                strata::spawn_strata_action(tx.clone(), "tune", name);
+            }
+        }
         KeyCode::Char('b') if !app.busy => {
             if app.health.online && app.health.loaded {
                 app.busy = true;
@@ -281,15 +342,113 @@ fn handle_dashboard_key(
     false
 }
 
+fn cycle_selected(app: &mut App, field: &str) {
+    if let Some(p) = app.presets.get_mut(app.selected) {
+        match strata::cycle_preset_field(p, field) {
+            Ok(msg) => {
+                app.status_ok = true;
+                app.status = msg;
+            }
+            Err(e) => {
+                app.status_ok = false;
+                app.status = e;
+            }
+        }
+    }
+}
+
+fn handle_monitor_key(app: &mut App, code: KeyCode, tx: &Sender<WorkerEvent>) -> bool {
+    match code {
+        KeyCode::Char('q') => return true,
+        KeyCode::Esc | KeyCode::Char('1') => app.tab = Tab::Dashboard,
+        KeyCode::Tab => app.tab = app.tab.next(),
+        KeyCode::Char('2') | KeyCode::Char('c') => app.tab = Tab::Chat,
+        KeyCode::Char('4') | KeyCode::Char('l') => {
+            app.log_follow = true;
+            app.tab = Tab::Logs;
+        }
+        KeyCode::Char('b') if !app.busy => {
+            if app.health.online && app.health.loaded {
+                app.busy = true;
+                strata::spawn_benchmark(tx.clone(), app.base_url());
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 fn handle_chat_key(
     app: &mut App,
     code: KeyCode,
     modifiers: KeyModifiers,
     tx: &Sender<WorkerEvent>,
 ) {
+    if app.show_sessions {
+        match code {
+            KeyCode::Esc => app.show_sessions = false,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if app.session_selected > 0 {
+                    app.session_selected -= 1;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if app.session_selected + 1 < app.sessions.len() {
+                    app.session_selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(sess) = app.sessions.get(app.session_selected).cloned() {
+                    app.active_session = sess;
+                    app.chat_scroll = 0;
+                    app.show_sessions = false;
+                    app.status_ok = true;
+                    app.status = format!("Loaded '{}'.", app.active_session.title);
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(sess) = app.sessions.get(app.session_selected).cloned() {
+                    chats::delete(&sess.id);
+                    app.sessions = chats::load_all();
+                    if app.active_session.id == sess.id {
+                        app.active_session = ChatSession::new();
+                    }
+                    if app.session_selected >= app.sessions.len() && app.session_selected > 0 {
+                        app.session_selected -= 1;
+                    }
+                    app.status_ok = true;
+                    app.status = format!("Deleted '{}'.", sess.title);
+                }
+            }
+            KeyCode::Char('n') => {
+                app.active_session = ChatSession::new();
+                app.chat_scroll = 0;
+                app.last_chat_tps = None;
+                app.show_sessions = false;
+                app.status_ok = true;
+                app.status = "Started new chat.".into();
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match code {
         KeyCode::Esc => app.tab = Tab::Dashboard,
         KeyCode::Tab => app.tab = app.tab.next(),
+        KeyCode::Char('o') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.sessions = chats::load_all();
+            app.session_selected = 0;
+            app.show_sessions = true;
+        }
+        KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
+            persist_active_session(app);
+            app.active_session = ChatSession::new();
+            app.chat_scroll = 0;
+            app.last_chat_tps = None;
+            app.status_ok = true;
+            app.status = "Started new chat.".into();
+        }
         KeyCode::Char('t') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.chat_thinking = !app.chat_thinking;
             app.status_ok = true;
@@ -300,7 +459,7 @@ fn handle_chat_key(
             };
         }
         KeyCode::Char('l') if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.messages.clear();
+            app.active_session.messages.clear();
             app.chat_scroll = 0;
             app.last_chat_tps = None;
         }
@@ -315,9 +474,12 @@ fn handle_chat_key(
                 return;
             }
             app.input.clear();
-            app.messages.push(("user".into(), prompt));
-            let history = app.messages.clone();
-            app.messages.push(("assistant".into(), String::new()));
+            app.active_session.messages.push(("user".into(), prompt));
+            app.active_session.update_title_if_default();
+            let history = app.active_session.messages.clone();
+            app.active_session
+                .messages
+                .push(("assistant".into(), String::new()));
             app.chat_streaming = true;
             app.status_ok = true;
             app.status = "Generating...".into();
@@ -351,10 +513,10 @@ fn delete_prev_word(s: &mut String) {
 fn handle_logs_key(app: &mut App, code: KeyCode) -> bool {
     match code {
         KeyCode::Char('q') => return true,
-        KeyCode::Esc => app.tab = Tab::Dashboard,
+        KeyCode::Esc | KeyCode::Char('1') => app.tab = Tab::Dashboard,
         KeyCode::Tab => app.tab = app.tab.next(),
-        KeyCode::Char('1') => app.tab = Tab::Dashboard,
         KeyCode::Char('2') => app.tab = Tab::Chat,
+        KeyCode::Char('3') => app.tab = Tab::Monitor,
         KeyCode::Up | KeyCode::Char('k') => {
             app.log_follow = false;
             app.log_scroll = app.log_scroll.saturating_sub(3);

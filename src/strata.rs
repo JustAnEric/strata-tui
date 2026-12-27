@@ -20,13 +20,13 @@ pub struct Preset {
     #[serde(default)]
     pub mtp: Option<String>,
     #[serde(default)]
-    pub parallel: Option<u32>,
-    #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
     pub vision: Option<String>,
     #[serde(skip)]
     pub file_stem: String,
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 impl Preset {
@@ -67,7 +67,7 @@ pub struct GpuStats {
     pub mem_used_mib: u64,
     pub mem_total_mib: u64,
     pub power_w: f32,
-    pub temp_c: u32,
+    pub temp_c: Option<u32>,
     pub util_pct: u32,
     pub sm_mhz: u32,
 }
@@ -78,6 +78,19 @@ pub struct MemStats {
     pub total_mib: u64,
     pub swap_used_mib: u64,
     pub swap_total_mib: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EngineTelemetry {
+    pub expert_slots: String,
+    pub hit_rate_pct: Option<f64>,
+    pub pcie_gb_s: Option<f64>,
+    pub cpu_pool_gb_s: Option<f64>,
+    pub pcie_frac: String,
+    pub last_prompt_tps: Option<f64>,
+    pub last_decode_tps: Option<f64>,
+    pub last_drafts: String,
+    pub conv_cache: String,
 }
 
 #[derive(Clone, Debug)]
@@ -104,7 +117,7 @@ pub enum WorkerEvent {
     Health(Health),
     Gpu(Option<GpuStats>),
     Mem(MemStats),
-    Logs(Vec<String>),
+    Logs(Vec<String>, EngineTelemetry),
 }
 
 pub fn home_dir() -> PathBuf {
@@ -137,11 +150,53 @@ pub fn load_presets() -> Vec<Preset> {
                 p.name = stem.clone();
             }
             p.file_stem = stem;
+            p.path = path;
             presets.push(p);
         }
     }
     presets.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     presets
+}
+
+pub fn cycle_preset_field(preset: &mut Preset, field: &str) -> Result<String, String> {
+    let raw = fs::read_to_string(&preset.path).map_err(|e| format!("Read preset failed: {e}"))?;
+    let mut val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Parse preset failed: {e}"))?;
+
+    let msg = match field {
+        "context" => {
+            let steps = [8192u64, 16384, 32768, 65536];
+            let cur = preset.context.unwrap_or(32768);
+            let idx = steps.iter().position(|&s| s == cur).unwrap_or(2);
+            let next = steps[(idx + 1) % steps.len()];
+            preset.context = Some(next);
+            val["context"] = json!(next);
+            format!("Context set to {}K (press r to apply).", next / 1024)
+        }
+        "kv" => {
+            let steps = ["int8", "q4_0", "k8v4", "fp8"];
+            let cur = preset.kv.as_deref().unwrap_or("int8");
+            let idx = steps.iter().position(|&s| s == cur).unwrap_or(0);
+            let next = steps[(idx + 1) % steps.len()];
+            preset.kv = Some(next.into());
+            val["kv"] = json!(next);
+            format!("KV format set to {next} (press r to apply).")
+        }
+        "vision" => {
+            let steps = ["off", "cpu", "gpu"];
+            let cur = preset.vision.as_deref().unwrap_or("off");
+            let idx = steps.iter().position(|&s| s == cur).unwrap_or(0);
+            let next = steps[(idx + 1) % steps.len()];
+            preset.vision = Some(next.into());
+            val["vision"] = json!(next);
+            format!("Vision set to {next} (press r to apply).")
+        }
+        _ => return Err(format!("Unknown field: {field}")),
+    };
+
+    let out = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    fs::write(&preset.path, out).map_err(|e| format!("Write preset failed: {e}"))?;
+    Ok(msg)
 }
 
 pub fn fetch_health(base_url: &str) -> Health {
@@ -223,19 +278,98 @@ pub fn read_gpu_stats() -> Option<GpuStats> {
         mem_used_mib: parts[1].parse::<f64>().unwrap_or(0.0) as u64,
         mem_total_mib: parts[2].parse::<f64>().unwrap_or(0.0) as u64,
         power_w: parts[3].parse::<f32>().unwrap_or(0.0),
-        temp_c: parts[4].parse::<u32>().unwrap_or(0),
+        temp_c: parts[4].parse::<u32>().ok(),
         util_pct: parts[5].parse::<u32>().unwrap_or(0),
         sm_mhz: parts[6].parse::<u32>().unwrap_or(0),
     })
 }
 
-pub fn tail_log(path: &Path, max_lines: usize) -> Vec<String> {
+pub fn tail_log_with_telemetry(path: &Path, max_lines: usize) -> (Vec<String>, EngineTelemetry) {
     let Ok(raw) = fs::read_to_string(path) else {
-        return vec![format!("No log yet at {}", path.display())];
+        return (
+            vec![format!("No log yet at {}", path.display())],
+            EngineTelemetry::default(),
+        );
     };
-    let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].to_vec()
+    let all_lines: Vec<&str> = raw.lines().collect();
+    let telemetry = parse_telemetry(&all_lines);
+    let start = all_lines.len().saturating_sub(max_lines);
+    let tail = all_lines[start..].iter().map(|s| (*s).to_string()).collect();
+    (tail, telemetry)
+}
+
+fn parse_telemetry(lines: &[&str]) -> EngineTelemetry {
+    let mut t = EngineTelemetry::default();
+    for line in lines {
+        if let Some(idx) = line.find("mid-coverage expert cache (") {
+            let rest = &line[idx + "mid-coverage expert cache (".len()..];
+            if let Some(end) = rest.find(')') {
+                t.expert_slots = rest[..end].to_string();
+            }
+        }
+        if let Some(idx) = line.find("decode expert cache hit rate: ") {
+            let rest = &line[idx + "decode expert cache hit rate: ".len()..];
+            if let Some(pct_end) = rest.find('%') {
+                if let Ok(v) = rest[..pct_end].parse::<f64>() {
+                    t.hit_rate_pct = Some(v);
+                }
+            }
+        }
+        if line.contains("CpuMoeMissPool:") && line.contains("link ") {
+            if let Some(pos) = line.find("link ") {
+                let rest = &line[pos + 5..];
+                if let Some(end) = rest.find(" GB/s") {
+                    t.pcie_gb_s = rest[..end].parse::<f64>().ok();
+                }
+            }
+            if let Some(pos) = line.find("takes ") {
+                if let Some(p_open) = line[pos..].find('(') {
+                    let sub = &line[pos + p_open + 1..];
+                    if let Some(end) = sub.find(" GB/s") {
+                        t.cpu_pool_gb_s = sub[..end].parse::<f64>().ok();
+                    }
+                }
+            }
+            if let Some(pos) = line.find("pcie_frac ") {
+                let rest = &line[pos + 10..];
+                if let Some(tok) = rest.split_whitespace().next() {
+                    t.pcie_frac = tok.trim_end_matches(',').to_string();
+                }
+            }
+        }
+        if let Some(idx) = line.find("conversation cache sized from the free RAM: ") {
+            let rest = &line[idx + "conversation cache sized from the free RAM: ".len()..];
+            if let Some(end) = rest.find(" MiB") {
+                t.conv_cache = format!("{} MiB", &rest[..end]);
+            }
+        }
+        if line.contains("generated in ") && line.contains("drafts accepted ") {
+            // e.g. prompt 55 tokens = 0 reused + 55 read in 735 ms (74.8 tok/s), 256 generated in 5192 ms (49.3 tok/s), drafts accepted 142 of 226
+            if let Some(p) = line.find("read in ") {
+                if let Some(open) = line[p..].find('(') {
+                    let sub = &line[p + open + 1..];
+                    if let Some(end) = sub.find(" tok/s") {
+                        t.last_prompt_tps = sub[..end].parse::<f64>().ok();
+                    }
+                }
+            }
+            if let Some(p) = line.find("generated in ") {
+                if let Some(open) = line[p..].find('(') {
+                    let sub = &line[p + open + 1..];
+                    if let Some(end) = sub.find(" tok/s") {
+                        t.last_decode_tps = sub[..end].parse::<f64>().ok();
+                    }
+                }
+            }
+            if let Some(p) = line.find("drafts accepted ") {
+                let sub = &line[p + "drafts accepted ".len()..];
+                if let Some(end) = sub.find(',') {
+                    t.last_drafts = sub[..end].trim().to_string();
+                }
+            }
+        }
+    }
+    t
 }
 
 pub fn spawn_strata_action(tx: Sender<WorkerEvent>, action: &'static str, preset_name: String) {
@@ -244,6 +378,7 @@ pub fn spawn_strata_action(tx: Sender<WorkerEvent>, action: &'static str, preset
             "start" => format!("Starting {preset_name}..."),
             "stop" => format!("Stopping {preset_name}..."),
             "restart" => format!("Restarting {preset_name}..."),
+            "tune" => format!("Tuning {preset_name} (quick)..."),
             _ => format!("Running {action} on {preset_name}..."),
         };
         let _ = tx.send(WorkerEvent::Status(verb));
@@ -263,6 +398,16 @@ pub fn spawn_strata_action(tx: Sender<WorkerEvent>, action: &'static str, preset
             "restart" => {
                 cmd.args(["--preset", &preset_name, "--restart", "--no-tui"]);
             }
+            "tune" => {
+                cmd.args([
+                    "--preset",
+                    &preset_name,
+                    "--tune",
+                    "quick",
+                    "--restart",
+                    "--no-tui",
+                ]);
+            }
             _ => {}
         }
 
@@ -272,6 +417,7 @@ pub fn spawn_strata_action(tx: Sender<WorkerEvent>, action: &'static str, preset
                     "start" => format!("Started {preset_name}."),
                     "stop" => format!("Stopped {preset_name}."),
                     "restart" => format!("Restarted {preset_name}."),
+                    "tune" => format!("Tuned & restarted {preset_name}."),
                     _ => format!("{action} done."),
                 };
                 let _ = tx.send(WorkerEvent::ActionDone { ok: true, msg });
