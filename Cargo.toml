@@ -1,0 +1,20 @@
+[package]
+name = "strata-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Fast Rust TUI for launching, monitoring, and chatting with local Strata models."
+license = "MIT"
+repository = "https://github.com/Rutytoi220/strata-tui"
+
+[dependencies]
+crossterm = "0.28"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
