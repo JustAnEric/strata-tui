@@ -193,13 +193,15 @@ fn run_loop(
         let Event::Key(key) = event::read()? else {
             continue;
         };
+        // Global Ctrl+C quit (handle raw 0x03 and case variations across terminals)
+        if (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')))
+            || key.code == KeyCode::Char('\x03')
+        {
+            break;
+        }
         if key.kind != KeyEventKind::Press {
             continue;
-        }
-
-        // Global Ctrl+C quit
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            break;
         }
 
         match app.tab {
