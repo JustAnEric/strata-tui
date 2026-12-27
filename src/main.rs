@@ -321,6 +321,12 @@ fn handle_chat_key(
             app.status = "Generating...".into();
             strata::spawn_chat_stream(tx.clone(), app.base_url(), history, app.chat_thinking);
         }
+        KeyCode::Backspace if modifiers.contains(KeyModifiers::CONTROL) => {
+            delete_prev_word(&mut app.input);
+        }
+        KeyCode::Char('w') | KeyCode::Char('h') if modifiers.contains(KeyModifiers::CONTROL) => {
+            delete_prev_word(&mut app.input);
+        }
         KeyCode::Backspace => {
             app.input.pop();
         }
@@ -329,6 +335,15 @@ fn handle_chat_key(
         }
         _ => {}
     }
+}
+
+fn delete_prev_word(s: &mut String) {
+    let trimmed = s.trim_end_matches(|c: char| c.is_whitespace());
+    let cut = trimmed
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    s.truncate(cut);
 }
 
 fn handle_logs_key(app: &mut App, code: KeyCode) -> bool {
