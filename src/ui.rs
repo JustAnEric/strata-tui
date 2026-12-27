@@ -521,12 +521,21 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
             format!(" {prompt_title} "),
             Style::default().fg(MAUVE).add_modifier(Modifier::BOLD),
         ));
+    let inner = input_block.inner(rows[1]);
     f.render_widget(
         Paragraph::new(Span::styled(app.input.as_str(), Style::default().fg(TEXT)))
             .block(input_block)
             .wrap(Wrap { trim: false }),
         rows[1],
     );
+
+    if !app.chat_streaming && inner.width > 0 && inner.height > 0 {
+        let len = app.input.chars().count() as u16;
+        let w = inner.width;
+        let cx = inner.x + (len % w);
+        let cy = (inner.y + len / w).min(inner.y + inner.height - 1);
+        f.set_cursor_position((cx, cy));
+    }
 }
 
 fn draw_logs(f: &mut Frame, area: Rect, app: &App) {
