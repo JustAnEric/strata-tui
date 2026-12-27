@@ -478,11 +478,15 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
                 format!("▸ {tag}"),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             )));
-            for l in content.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {l}"),
-                    Style::default().fg(TEXT),
-                )));
+            if role == "user" {
+                for l in content.lines() {
+                    lines.push(Line::from(Span::styled(
+                        l.to_string(),
+                        Style::default().fg(TEXT),
+                    )));
+                }
+            } else {
+                lines.extend(render_markdown(content));
             }
             lines.push(Line::from(""));
         }
@@ -602,4 +606,134 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Line::from(keys),
     ];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
+fn render_markdown(text: &str) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            in_code = !in_code;
+            if in_code {
+                let lang = rest.trim();
+                let header = if lang.is_empty() {
+                    "─── code ───".to_string()
+                } else {
+                    format!("─── {lang} ───")
+                };
+                out.push(Line::from(Span::styled(header, Style::default().fg(DIM))));
+            } else {
+                out.push(Line::from(Span::styled(
+                    "────────────",
+                    Style::default().fg(DIM),
+                )));
+            }
+            continue;
+        }
+
+        if in_code {
+            out.push(Line::from(Span::styled(
+                format!("  {raw}"),
+                Style::default().fg(TEAL).bg(SURFACE),
+            )));
+            continue;
+        }
+
+        // Headings
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            out.push(Line::from(parse_inline(
+                h,
+                Style::default().fg(MAUVE).add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+
+        // Bullet lists
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let mut spans = vec![Span::styled("• ", Style::default().fg(BLUE))];
+            spans.extend(parse_inline(item, Style::default().fg(TEXT)));
+            out.push(Line::from(spans));
+            continue;
+        }
+
+        out.push(Line::from(parse_inline(raw, Style::default().fg(TEXT))));
+    }
+
+    out
+}
+
+fn parse_inline(input: &str, base: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>, style: Style| {
+        if !buf.is_empty() {
+            spans.push(Span::styled(std::mem::take(buf), style));
+        }
+    };
+
+    while i < chars.len() {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '`') {
+                flush(&mut buf, &mut spans, base);
+                let inner: String = chars[i + 1..i + 1 + end].iter().collect();
+                spans.push(Span::styled(
+                    inner,
+                    Style::default().fg(TEAL).bg(SURFACE),
+                ));
+                i += end + 2;
+                continue;
+            }
+        }
+        // Bold: **...** or __...__
+        if i + 1 < chars.len()
+            && ((chars[i] == '*' && chars[i + 1] == '*')
+                || (chars[i] == '_' && chars[i + 1] == '_'))
+        {
+            let delim = chars[i];
+            let mut found = None;
+            for j in i + 2..chars.len().saturating_sub(1) {
+                if chars[j] == delim && chars[j + 1] == delim {
+                    found = Some(j);
+                    break;
+                }
+            }
+            if let Some(end) = found {
+                flush(&mut buf, &mut spans, base);
+                let inner: String = chars[i + 2..end].iter().collect();
+                spans.push(Span::styled(inner, base.add_modifier(Modifier::BOLD)));
+                i = end + 2;
+                continue;
+            }
+        }
+        // Italic: *...*
+        if chars[i] == '*' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '*') {
+                if end > 0 && !chars[i + end].is_whitespace() {
+                    flush(&mut buf, &mut spans, base);
+                    let inner: String = chars[i + 1..i + 1 + end].iter().collect();
+                    spans.push(Span::styled(inner, base.add_modifier(Modifier::ITALIC)));
+                    i += end + 2;
+                    continue;
+                }
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+
+    flush(&mut buf, &mut spans, base);
+    spans
 }
