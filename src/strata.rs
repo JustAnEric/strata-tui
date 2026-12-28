@@ -22,6 +22,8 @@ pub struct Preset {
     #[serde(default)]
     pub mtp: Option<String>,
     #[serde(default)]
+    pub gpus: Option<String>,
+    #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
     pub vision: Option<String>,
@@ -259,7 +261,47 @@ pub fn read_mem_stats() -> MemStats {
     }
 }
 
+pub fn save_preset_gpus(preset: &mut Preset, gpus: Option<String>) -> Result<(), String> {
+    let raw = fs::read_to_string(&preset.path).map_err(|e| format!("Read preset failed: {e}"))?;
+    let mut val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Parse preset failed: {e}"))?;
+    val["gpus"] = match &gpus {
+        Some(g) if !g.is_empty() => json!(g),
+        _ => Value::Null,
+    };
+    let out = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    fs::write(&preset.path, out).map_err(|e| format!("Write preset failed: {e}"))?;
+    preset.gpus = gpus;
+    Ok(())
+}
+
+fn tool_exists(name: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn has_nvidia_smi() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| tool_exists("nvidia-smi"))
+}
+
+fn has_amd_smi() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| tool_exists("amd-smi"))
+}
+
+fn has_xpu_smi() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| tool_exists("xpu-smi"))
+}
+
 pub fn read_nvidia_gpu_stats() -> Vec<GpuStats> {
+    if !has_nvidia_smi() {
+        return Vec::new();
+    }
     let Ok(out) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=index,name,memory.used,memory.total,power.draw,temperature.gpu,utilization.gpu,clocks.sm",
@@ -331,6 +373,9 @@ fn cached_amd_names() -> &'static HashMap<u64, String> {
 }
 
 fn read_amd_gpus() -> Vec<GpuStats> {
+    if !has_amd_smi() {
+        return Vec::new();
+    }
     let Ok(out) = Command::new("amd-smi")
         .args(["metric", "--json"])
         .stderr(Stdio::null())
@@ -422,15 +467,17 @@ fn find_pci_devices_by_vendor(target_vendor: u16) -> IoResult<Vec<PathBuf>> {
 }
 
 pub fn read_intel_gpus() -> Vec<GpuStats> {
-    if let Ok(out) = Command::new("xpu-smi")
-        .args(["query", "--json"])
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) {
-                if let Some(gpus) = parse_xpu_smi_gpus(&root).filter(|gpus| !gpus.is_empty()) {
-                    return gpus;
+    if has_xpu_smi() {
+        if let Ok(out) = Command::new("xpu-smi")
+            .args(["query", "--json"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) {
+                    if let Some(gpus) = parse_xpu_smi_gpus(&root).filter(|gpus| !gpus.is_empty()) {
+                        return gpus;
+                    }
                 }
             }
         }
@@ -635,7 +682,12 @@ fn parse_telemetry(lines: &[&str]) -> EngineTelemetry {
     t
 }
 
-pub fn spawn_strata_action(tx: Sender<WorkerEvent>, action: &'static str, preset_name: String) {
+pub fn spawn_strata_action(
+    tx: Sender<WorkerEvent>,
+    action: &'static str,
+    preset_name: String,
+    gpu_indices: Option<String>,
+) {
     std::thread::spawn(move || {
         let verb = match action {
             "start" => format!("Starting {preset_name}..."),
@@ -654,12 +706,22 @@ pub fn spawn_strata_action(tx: Sender<WorkerEvent>, action: &'static str, preset
         match action {
             "start" => {
                 cmd.args(["--preset", &preset_name, "--no-tui"]);
+                if let Some(ref g) = gpu_indices {
+                    if !g.is_empty() {
+                        cmd.args(["--gpu", g]);
+                    }
+                }
             }
             "stop" => {
                 cmd.args(["--stop", "--preset", &preset_name]);
             }
             "restart" => {
                 cmd.args(["--preset", &preset_name, "--restart", "--no-tui"]);
+                if let Some(ref g) = gpu_indices {
+                    if !g.is_empty() {
+                        cmd.args(["--gpu", g]);
+                    }
+                }
             }
             "tune" => {
                 cmd.args([
@@ -670,6 +732,11 @@ pub fn spawn_strata_action(tx: Sender<WorkerEvent>, action: &'static str, preset
                     "--restart",
                     "--no-tui",
                 ]);
+                if let Some(ref g) = gpu_indices {
+                    if !g.is_empty() {
+                        cmd.args(["--gpu", g]);
+                    }
+                }
             }
             _ => {}
         }
