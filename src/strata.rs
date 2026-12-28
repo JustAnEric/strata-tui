@@ -1,11 +1,13 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Result as IoResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Preset {
@@ -63,6 +65,7 @@ pub struct Health {
 
 #[derive(Clone, Debug, Default)]
 pub struct GpuStats {
+    pub id: String,
     pub name: String,
     pub mem_used_mib: u64,
     pub mem_total_mib: u64,
@@ -70,6 +73,7 @@ pub struct GpuStats {
     pub temp_c: Option<u32>,
     pub util_pct: u32,
     pub sm_mhz: u32,
+    pub vendor: String, // "nvidia", "amd" or "intel"
 }
 
 #[derive(Clone, Debug, Default)]
@@ -115,7 +119,7 @@ pub enum WorkerEvent {
         err: Option<String>,
     },
     Health(Health),
-    Gpu(Option<GpuStats>),
+    Gpu(Vec<GpuStats>),
     Mem(MemStats),
     Logs(Vec<String>, EngineTelemetry),
 }
@@ -154,7 +158,7 @@ pub fn load_presets() -> Vec<Preset> {
             presets.push(p);
         }
     }
-    presets.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    presets.sort_by_key(|p| p.name.to_lowercase());
     presets
 }
 
@@ -255,33 +259,292 @@ pub fn read_mem_stats() -> MemStats {
     }
 }
 
-pub fn read_gpu_stats() -> Option<GpuStats> {
-    let out = Command::new("nvidia-smi")
+pub fn read_nvidia_gpu_stats() -> Vec<GpuStats> {
+    let Ok(out) = Command::new("nvidia-smi")
         .args([
-            "--query-gpu=name,memory.used,memory.total,power.draw,temperature.gpu,utilization.gpu,clocks.sm",
+            "--query-gpu=index,name,memory.used,memory.total,power.draw,temperature.gpu,utilization.gpu,clocks.sm",
             "--format=csv,noheader,nounits",
         ])
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let first = line.lines().next()?;
-    let parts: Vec<&str> = first.split(',').map(|s| s.trim()).collect();
-    if parts.len() < 7 {
-        return None;
-    }
-    Some(GpuStats {
-        name: parts[0].to_string(),
-        mem_used_mib: parts[1].parse::<f64>().unwrap_or(0.0) as u64,
-        mem_total_mib: parts[2].parse::<f64>().unwrap_or(0.0) as u64,
-        power_w: parts[3].parse::<f32>().unwrap_or(0.0),
-        temp_c: parts[4].parse::<u32>().ok(),
-        util_pct: parts[5].parse::<u32>().unwrap_or(0),
-        sm_mhz: parts[6].parse::<u32>().unwrap_or(0),
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+            if parts.len() < 8 {
+                return None;
+            }
+            Some(GpuStats {
+                id: format!("nvidia-{}", parts[0]),
+                name: parts[1].to_string(),
+                mem_used_mib: parts[2].parse::<f64>().unwrap_or(0.0) as u64,
+                mem_total_mib: parts[3].parse::<f64>().unwrap_or(0.0) as u64,
+                power_w: parts[4].parse::<f32>().unwrap_or(0.0),
+                temp_c: parts[5].parse::<u32>().ok(),
+                util_pct: parts[6].parse::<u32>().unwrap_or(0),
+                sm_mhz: parts[7].parse::<u32>().unwrap_or(0),
+                vendor: "nvidia".to_string(),
+            })
+        })
+        .collect()
+}
+
+fn cached_amd_names() -> &'static HashMap<u64, String> {
+    static NAMES: OnceLock<HashMap<u64, String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut map = HashMap::new();
+        let Ok(out) = Command::new("amd-smi")
+            .args(["static", "--json"])
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return map;
+        };
+        if !out.status.success() {
+            return map;
+        }
+        let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return map;
+        };
+        if let Some(list) = root.get("gpu_data").and_then(Value::as_array) {
+            for item in list {
+                let Some(idx) = item.get("gpu").and_then(Value::as_u64) else {
+                    continue;
+                };
+                if let Some(name) = item
+                    .pointer("/asic/market_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != "N/A")
+                {
+                    map.insert(idx, name.to_string());
+                }
+            }
+        }
+        map
     })
+}
+
+fn read_amd_gpus() -> Vec<GpuStats> {
+    let Ok(out) = Command::new("amd-smi")
+        .args(["metric", "--json"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let Some(list) = root.get("gpu_data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let names = cached_amd_names();
+    list.iter()
+        .map(|item| {
+            let idx = item.get("gpu").and_then(Value::as_u64).unwrap_or(0);
+            let name = names
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| format!("AMD GPU {idx}"));
+
+            let mem_used_mib = item
+                .pointer("/mem_usage/used_vram/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mem_total_mib = item
+                .pointer("/mem_usage/total_vram/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let power_w = item
+                .pointer("/power/socket_power/value")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let temp_c = item
+                .pointer("/temperature/edge/value")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let util_pct = item
+                .pointer("/usage/gfx_activity/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let sm_mhz = item
+                .pointer("/clock/gfx_0/clk/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+
+            GpuStats {
+                id: format!("amd-{idx}"),
+                name,
+                mem_used_mib,
+                mem_total_mib,
+                power_w,
+                temp_c,
+                util_pct,
+                sm_mhz,
+                vendor: "amd".to_string()
+            }
+        })
+        .collect()
+}
+
+fn find_pci_devices_by_vendor(target_vendor: u16) -> IoResult<Vec<PathBuf>> {
+    let mut matching_devices = Vec::new();
+
+    for entry in fs::read_dir("/sys/bus/pci/devices")? {
+        let entry = entry?;
+        let device_path = entry.path();
+        let vendor_file = device_path.join("vendor");
+
+        let Ok(raw_vendor) = fs::read_to_string(&vendor_file) else {
+            continue;
+        };
+
+        let cleaned = raw_vendor.trim().trim_start_matches("0x");
+        if let Ok(vendor_id) = u16::from_str_radix(cleaned, 16) {
+            if vendor_id == target_vendor {
+                matching_devices.push(device_path);
+            }
+        }
+    }
+
+    matching_devices.sort();
+    Ok(matching_devices)
+}
+
+pub fn read_intel_gpus() -> Vec<GpuStats> {
+    if let Ok(out) = Command::new("xpu-smi")
+        .args(["query", "--json"])
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) {
+                if let Some(gpus) = parse_xpu_smi_gpus(&root).filter(|gpus| !gpus.is_empty()) {
+                    return gpus;
+                }
+            }
+        }
+    }
+
+    read_intel_gpus_from_sysfs()
+}
+
+fn parse_xpu_smi_gpus(root: &Value) -> Option<Vec<GpuStats>> {
+    let gpus = root.get("gpus")?.as_array()?;
+    Some(
+        gpus.iter()
+            .enumerate()
+            .map(|(index, gpu)| {
+                let pci_id = gpu
+                    .get("pci_bus_id")
+                    .or_else(|| gpu.pointer("/pci/bus_id"))
+                    .and_then(Value::as_str);
+                let device_index = gpu.get("device_index").and_then(|value| {
+                    value
+                        .as_u64()
+                        .map(|index| index.to_string())
+                        .or_else(|| value.as_str().map(str::to_string))
+                });
+                let id_suffix = pci_id
+                    .map(str::to_string)
+                    .or(device_index.clone())
+                    .unwrap_or_else(|| index.to_string());
+                let name = gpu
+                    .get("product_name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty() && *name != "N/A")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Intel GPU {id_suffix}"));
+                let metric = |path| parse_xpu_smi_metric(gpu, path);
+
+                GpuStats {
+                    id: format!("intel-{id_suffix}"),
+                    name,
+                    mem_used_mib: metric("/fb_memory_usage/used")
+                        .map(|value| value.max(0.0).round() as u64)
+                        .unwrap_or(0),
+                    mem_total_mib: metric("/fb_memory_usage/total")
+                        .map(|value| value.max(0.0).round() as u64)
+                        .unwrap_or(0),
+                    power_w: metric("/gpu_power_readings/instantaneous_power_draw")
+                        .or_else(|| metric("/gpu_power_readings/average_power_draw"))
+                        .unwrap_or(0.0) as f32,
+                    temp_c: metric("/temperature/gpu_current_temp")
+                        .map(|value| value.max(0.0).round() as u32),
+                    util_pct: metric("/utilization/gpu")
+                        .map(|value| value.max(0.0).round() as u32)
+                        .unwrap_or(0),
+                    sm_mhz: metric("/clocks/graphics")
+                        .map(|value| value.max(0.0).round() as u32)
+                        .unwrap_or(0),
+                    vendor: "intel".to_string(),
+                }
+            })
+            .collect(),
+    )
+}
+
+fn parse_xpu_smi_metric(gpu: &Value, path: &str) -> Option<f64> {
+    let value = gpu.pointer(path)?;
+    value.as_f64().or_else(|| {
+        value
+            .as_str()?
+            .split_whitespace()
+            .next()?
+            .parse::<f64>()
+            .ok()
+    })
+}
+
+fn read_intel_gpus_from_sysfs() -> Vec<GpuStats> {
+    let Ok(devices) = find_pci_devices_by_vendor(0x8086) else {
+        return Vec::new();
+    };
+
+    devices
+        .into_iter()
+        .filter_map(|device| {
+            let class = fs::read_to_string(device.join("class")).ok()?;
+            let class = class.trim().trim_start_matches("0x");
+            let class = u32::from_str_radix(class, 16).ok()?;
+            if class >> 16 != 0x03 {
+                return None;
+            }
+
+            let pci_address = device.file_name()?.to_str()?;
+            let device_id = fs::read_to_string(device.join("device"))
+                .ok()
+                .map(|id| id.trim().trim_start_matches("0x").to_ascii_uppercase())
+                .filter(|id| !id.is_empty());
+            let name = device_id
+                .map(|id| format!("Intel GPU 0x{id}"))
+                .unwrap_or_else(|| format!("Intel GPU {pci_address}"));
+
+            Some(GpuStats {
+                id: format!("intel-{pci_address}"),
+                name,
+                vendor: "intel".to_string(),
+                ..GpuStats::default()
+            })
+        })
+        .collect()
+}
+
+pub fn read_multi_gpu_stats() -> Vec<GpuStats> {
+    let mut gpus = read_nvidia_gpu_stats();
+    gpus.extend(read_amd_gpus());
+    gpus.extend(read_intel_gpus());
+    gpus
 }
 
 pub fn tail_log_with_telemetry(path: &Path, max_lines: usize) -> (Vec<String>, EngineTelemetry) {
