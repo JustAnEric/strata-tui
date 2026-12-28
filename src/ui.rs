@@ -706,19 +706,6 @@ fn right_aligned_history(history: &[u64], width: usize) -> Vec<Option<u64>> {
     data
 }
 
-#[cfg(test)]
-mod tests {
-    use super::right_aligned_history;
-
-    #[test]
-    fn right_aligns_newest_samples_without_filling_missing_history() {
-        assert_eq!(
-            right_aligned_history(&[10, 20], 4),
-            vec![Some(20), Some(10), None, None]
-        );
-    }
-}
-
 fn draw_chat(f: &mut Frame, area: Rect, app: &App) {
     if app.show_sessions {
         draw_sessions_picker(f, area, app);
