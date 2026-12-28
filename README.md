@@ -1,27 +1,24 @@
 # strata-tui
 
-A fast, minimal Rust TUI for launching, monitoring, benchmarking, and chatting with local [Strata](https://github.com/Niko1221/Strata) models.
+A fast, simple Rust TUI for running [Strata](https://github.com/Niko1221/Strata) models from the terminal.
 
-## Features
-
-- Reads your Strata launch presets directly from `~/.config/strata/launch-presets/`
-- Start, stop, restart, tune (`t`), and edit preset context/KV/vision (`C`/`K`/`V`) right from the Dashboard (sets `STRATA_ENGINE_BACKEND=cuda` automatically when an NVIDIA GPU is present)
-- Live VRAM, RAM, swap, GPU clock/power/temp, and server health gauges
-- Built-in 256-token benchmark (`b`) showing decode tok/s, prefill tok/s, TTFT, and draft acceptance
-- Persistent multi-chat sessions (`~/.local/share/strata-tui/chats/`) with streaming SSE replies, markdown rendering, live tok/s, blinking cursor, `Ctrl+Backspace`/`Ctrl+W` word delete, and thinking toggle (`Ctrl+T`)
-- Monitor tab (`3` / `m`) with live GPU/VRAM/RAM sparklines, expert cache hit rate, PCIe/CPU pool bandwidth, conversation cache, last request metrics, and OpenAI/Anthropic endpoints
-- Live engine log tail (`4` / `l`)
+Start/stop/restart presets, tweak context/KV/vision, run quick benchmarks, watch live GPU/VRAM/RAM sparklines and expert cache stats, tail logs, and chat with streaming markdown and saved sessions.
 
 ## Install
 
-Requires Rust (`cargo`) and `strata` in your `PATH`.
-
+**One-line (Linux x86_64)**
 ```sh
-git clone https://github.com/Rutytoi220/strata-tui.git
-cd strata-tui
-cargo build --release
-cp target/release/strata-tui ~/.local/bin/
+curl -fsSL https://raw.githubusercontent.com/Rutytoi220/strata-tui/main/install.sh | sh
 ```
+
+**Or grab the binary directly** from the [Releases page](https://github.com/Rutytoi220/strata-tui/releases/latest).
+
+**Or build with Cargo (any OS)**
+```sh
+cargo install --git https://github.com/Rutytoi220/strata-tui
+```
+
+Requires `strata` in your `PATH`.
 
 ## Usage
 
@@ -29,28 +26,24 @@ cp target/release/strata-tui ~/.local/bin/
 strata-tui
 ```
 
-### Keybindings
+### Keys
 
 **Dashboard (`1`)**
-- `j` / `k` or `↑` / `↓` — select preset
-- `s` — start · `x` — stop · `r` — restart · `t` — quick tune · `b` — 256-token benchmark
-- `C` / `K` / `V` — cycle context / KV format / vision mode on the selected preset
-- `c` / `2` — Chat · `m` / `3` — Monitor · `l` / `4` — Logs
-- `q` / `Ctrl+C` — quit (leaves the server running)
+- `j` / `k` — pick preset
+- `s` start · `x` stop · `r` restart · `t` quick tune · `b` 256-token bench
+- `C` / `K` / `V` — cycle context / KV format / vision
+- `c` Chat · `m` Monitor · `l` Logs · `q` / `Ctrl+C` quit
 
 **Chat (`2`)**
-- `Enter` — send message
-- `Ctrl+N` — new chat (auto-saves current)
-- `Ctrl+O` — open saved chats (`Enter` open, `d` delete, `n` new)
-- `Ctrl+T` — toggle thinking · `Ctrl+L` — clear messages
-- `Ctrl+Backspace` / `Ctrl+W` — delete previous word
-- `Esc` — back to Dashboard
+- `Enter` send · `Ctrl+N` new chat · `Ctrl+O` saved chats (`Enter` open, `d` delete)
+- `Ctrl+T` toggle thinking · `Ctrl+L` clear · `Ctrl+Backspace` / `Ctrl+W` delete word · `Esc` back
 
 **Monitor (`3`)**
-- `b` — run benchmark · `l` — Logs · `c` — Chat · `q` / `Ctrl+C` — quit
+- Live GPU/VRAM/RAM sparklines, expert cache hit rate, PCIe/CPU pool speed, and endpoints
+- `b` bench · `l` logs · `c` chat · `q` / `Ctrl+C` quit
 
 **Logs (`4`)**
-- `j` / `k` or `↑` / `↓` — scroll · `G` — resume auto-follow · `Esc` — back to Dashboard
+- `j` / `k` scroll · `G` follow · `Esc` back
 
 ## License
 
