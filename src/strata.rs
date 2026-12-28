@@ -85,6 +85,12 @@ pub struct MemStats {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct CpuStats {
+    pub temp_c: u64,
+    pub util_pct: u64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct EngineTelemetry {
     pub expert_slots: String,
     pub hit_rate_pct: Option<f64>,
@@ -121,6 +127,7 @@ pub enum WorkerEvent {
     Health(Health),
     Gpu(Vec<GpuStats>),
     Mem(MemStats),
+    Cpu(CpuStats),
     Logs(Vec<String>, EngineTelemetry),
 }
 
@@ -257,6 +264,97 @@ pub fn read_mem_stats() -> MemStats {
         swap_used_mib: swap_total.saturating_sub(swap_free) / 1024,
         swap_total_mib: swap_total / 1024,
     }
+}
+
+fn find_and_read_cpu_temp() -> Option<f64> {
+    // check /sys/class/hwmon (intel coretemp, amd k10temp, etc)
+    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
+
+            if matches!(name.trim(), "coretemp" | "k10temp" | "zenpower" | "cpu_thermal") {
+                if let Some(temp_c) = read_millidegrees(&dir.join("temp1_input")) {
+                    return Some(temp_c);
+                }
+            }
+        }
+    }
+
+    // fallback to /sys/class/thermal (acpi, arm, vms...)
+    if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let zone_type = fs::read_to_string(dir.join("type")).unwrap_or_default();
+
+            if zone_type.trim().contains("pkg") || zone_type.trim().contains("cpu") {
+                if let Some(temp_c) = read_millidegrees(&dir.join("temp")) {
+                    return Some(temp_c);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn read_millidegrees(path: &Path) -> Option<f64> {
+    // for *C
+    let raw = fs::read_to_string(path).ok()?;
+    let millidegrees: f64 = raw.trim().parse().ok()?;
+    Some(millidegrees / 1000.0)
+}
+
+pub fn read_cpu_stats() -> CpuStats {
+    let content = fs::read_to_string("/proc/stat")
+        .unwrap_or("".to_string());
+    let first_line_u: Option<&str> = content
+        .lines()
+        .next();
+    let first_line: &str;
+
+    if first_line_u.is_none() {
+        return CpuStats {
+            temp_c: 0, util_pct: 0
+        };
+    }
+
+    first_line = first_line_u.unwrap();
+
+    // Skip the "cpu" label and parse all numeric columns into u64
+    let nums: Vec<u64> = first_line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse().ok())
+        .collect();
+
+    if nums.len() < 5 {
+        return CpuStats { temp_c: 0, util_pct: 0 };
+    }
+
+    let total: u64 = nums.iter().sum();
+    let idle = nums[3] + nums[4]; // idle (index 3) + iowait (index 4)
+    let fp = "/tmp/.stratatui_prev_cpu_stat";
+    let mut cpu_usage: f64 = 0.0;
+
+    if let Ok(prev_content) = fs::read_to_string(fp) {
+        let prev: Vec<u64> = prev_content
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+
+        if prev.len() == 2 {
+            let diff_total = total.saturating_sub(prev[0]);
+            let diff_idle = idle.saturating_sub(prev[1]);
+
+            if diff_total > 0 {
+                cpu_usage = 100.0 * (diff_total - diff_idle) as f64 / diff_total as f64;
+            }
+        }
+    };
+
+    let _ = fs::write(fp, format!("{} {}", total, idle));
+    CpuStats { temp_c: find_and_read_cpu_temp().unwrap().floor() as u64, util_pct: cpu_usage.floor() as u64 }
 }
 
 pub fn read_nvidia_gpu_stats() -> Vec<GpuStats> {
@@ -713,7 +811,7 @@ fn has_nvidia() -> bool {
     Path::new("/dev/nvidia0").exists()
 }
 
-pub fn spawn_benchmark(tx: Sender<WorkerEvent>, base_url: String) {
+pub fn spawn_benchmark(tx: Sender<WorkerEvent>, base_url: String, api_key: Option<String>) {
     std::thread::spawn(move || {
         let _ = tx.send(WorkerEvent::Status("Running 256-token benchmark...".into()));
         let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
@@ -730,7 +828,14 @@ pub fn spawn_benchmark(tx: Sender<WorkerEvent>, base_url: String) {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(120))
             .build();
-        let res = agent.post(&url).send_json(body);
+        let request = if let Some(api_key) = api_key.as_deref() {
+            agent
+                .post(&url)
+                .set("Authorization", &format!("Bearer {api_key}"))
+        } else {
+            agent.post(&url)
+        };
+        let res = request.send_json(body);
         match res {
             Ok(resp) => match resp.into_json::<Value>() {
                 Ok(val) => {
@@ -770,6 +875,7 @@ pub fn spawn_chat_stream(
     base_url: String,
     messages: Vec<(String, String)>,
     thinking: bool,
+    api_key: Option<String>
 ) {
     std::thread::spawn(move || {
         let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
@@ -782,14 +888,22 @@ pub fn spawn_chat_stream(
             "messages": payload_msgs,
             "stream": true,
             "temperature": 0.6,
-            "chat_template_kwargs": { "enable_thinking": thinking }
+            "chat_template_kwargs": { "enable_thinking": thinking },
         });
         let agent = ureq::AgentBuilder::new()
             .timeout_read(Duration::from_secs(120))
             .timeout_connect(Duration::from_secs(5))
             .build();
 
-        let resp = match agent.post(&url).send_json(body) {
+        let request = if let Some(api_key) = api_key.as_deref() {
+            agent
+                .post(&url)
+                .set("Authorization", &format!("Bearer {api_key}"))
+        } else {
+            agent.post(&url)
+        };
+
+        let resp = match request.send_json(body) {
             Ok(r) => r,
             Err(e) => {
                 let _ = tx.send(WorkerEvent::ChatDone {

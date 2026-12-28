@@ -1,5 +1,5 @@
 use crate::chats::ChatSession;
-use crate::strata::{BenchResult, EngineTelemetry, GpuStats, Health, MemStats, Preset};
+use crate::strata::{BenchResult, EngineTelemetry, GpuStats, Health, MemStats, CpuStats, Preset};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
@@ -10,6 +10,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use std::collections::HashMap;
+use std::process::Command;
 
 // Catppuccin Mocha palette (transparent-terminal friendly)
 const TEXT: Color = Color::Rgb(205, 214, 244);
@@ -52,8 +53,11 @@ pub struct App {
     pub gpu: Vec<GpuStats>,
     pub gpu_histories: HashMap<String, GpuHistory>,
     pub mem: MemStats,
+    pub cpu: CpuStats,
     pub telemetry: EngineTelemetry,
     pub ram_hist: Vec<u64>,
+    pub cpu_hist: Vec<u64>,
+    pub cpu_temp_hist: Vec<u64>,
     pub logs: Vec<String>,
     pub log_scroll: u16,
     pub log_follow: bool,
@@ -71,6 +75,9 @@ pub struct App {
     pub chat_thinking: bool,
     pub last_chat_tps: Option<f64>,
     pub chat_scroll: u16,
+    // monitor tab, benchmarking and chat
+    pub show_api_key: bool,
+    pub api_key: Option<Result<String, String>>,
 }
 
 #[derive(Default)]
@@ -88,6 +95,47 @@ impl App {
         self.selected_preset()
             .map(|p| p.base_url())
             .unwrap_or_else(|| "http://127.0.0.1:8080".into())
+    }
+
+    pub fn load_api_key(&mut self) {
+        if self.api_key.is_some() {
+            return;
+        }
+
+        let result = Command::new("strata")
+            .args(["launch", "--show-key"])
+            .output()
+            .map_err(|error| format!("Failed to run strata launch --show-key: {error}"))
+            .and_then(|output| {
+                if output.status.success() {
+                    parse_api_key_output(&output.stdout)
+                } else {
+                    let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    Err(if error.is_empty() {
+                        format!("strata launch --show-key exited with {}", output.status)
+                    } else {
+                        error
+                    })
+                }
+            });
+        self.api_key = Some(result);
+    }
+
+    pub fn api_key_for_request(&mut self) -> Option<String> {
+        self.load_api_key();
+        self.api_key
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .cloned()
+    }
+}
+
+fn parse_api_key_output(stdout: &[u8]) -> Result<String, String> {
+    let key = String::from_utf8_lossy(stdout).trim().to_string();
+    if key.is_empty() {
+        Err("strata launch --show-key returned an empty key".into())
+    } else {
+        Ok(key)
     }
 }
 
@@ -617,6 +665,8 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
             let display_name = gpu
                 .name
                 .strip_prefix("NVIDIA GeForce ")
+                .unwrap_or(&gpu.name)
+                .strip_prefix("AMD Radeon ")
                 .unwrap_or(&gpu.name);
             let history = app.gpu_histories.get(&gpu.id);
             let util_history = history.map(|h| h.util.as_slice()).unwrap_or(&[]);
@@ -655,6 +705,41 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
+    let cpu_charts = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[2]);
+    let cpu_util_title = format!("CPU Util ({}%)", app.cpu.util_pct);
+    let cpu_util_block = rounded_block(&cpu_util_title);
+    let cpu_util_data = right_aligned_history(
+        &app.cpu_hist,
+        cpu_util_block.inner(cpu_charts[0]).width as usize,
+    );
+    let cpu_temp_title = format!("CPU Temp ({}°C)", app.cpu.temp_c);
+    let cpu_temp_block = rounded_block(&cpu_temp_title);
+    let cpu_temp_data = right_aligned_history(
+        &app.cpu_temp_hist,
+        cpu_temp_block.inner(cpu_charts[1]).width as usize,
+    );
+    f.render_widget(
+        Sparkline::default()
+            .block(cpu_util_block)
+            .data(cpu_util_data)
+            .max(100)
+            .direction(RenderDirection::RightToLeft)
+            .style(Style::default().fg(BLUE)),
+        cpu_charts[0],
+    );
+    f.render_widget(
+        Sparkline::default()
+            .block(cpu_temp_block)
+            .data(cpu_temp_data)
+            .max(120)
+            .direction(RenderDirection::RightToLeft)
+            .style(Style::default().fg(PEACH)),
+        cpu_charts[1],
+    );
+
     let ram_pct = (app.mem.used_mib * 100)
         .checked_div(app.mem.total_mib)
         .unwrap_or(0);
@@ -664,8 +749,18 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
             .data(&app.ram_hist)
             .max(100)
             .style(Style::default().fg(BLUE)),
-        rows[2],
+        rows[3],
     );
+
+    let (api_key_display, api_key_color) = if app.show_api_key {
+        match app.api_key.as_ref() {
+            Some(Ok(key)) => (key.clone(), BLUE),
+            Some(Err(error)) => (format!("unavailable: {error}"), RED),
+            None => ("unavailable: key not loaded".into(), RED),
+        }
+    } else {
+        ("••••••••••••".into(), BLUE)
+    };
 
     let connect_lines = vec![
         Line::from(vec![
@@ -675,6 +770,12 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled("Anthropic  ", Style::default().fg(DIM)),
             Span::styled(app.base_url(), Style::default().fg(BLUE)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("API key  ", Style::default().fg(DIM)),
+            Span::styled(api_key_display, Style::default().fg(api_key_color)),
+            Span::styled(format!(" (press k to {})", if app.show_api_key {"hide"} else {"reveal"}), Style::default().fg(DIM))
         ]),
         Line::from(""),
         Line::from(vec![
@@ -690,7 +791,7 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(connect_lines)
             .block(rounded_block("Endpoints & Connect"))
             .wrap(Wrap { trim: true }),
-        rows[3],
+        rows[4],
     );
 }
 
@@ -918,7 +1019,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             }
         }
         Tab::Monitor => {
-            for (k, l) in [("b", "bench"), ("l", "logs"), ("c", "chat"), ("q", "quit")] {
+            for (k, l) in [("k", "api key"), ("b", "bench"), ("l", "logs"), ("c", "chat"), ("q", "quit")] {
                 keys.extend(keycap(k, l));
             }
         }

@@ -51,8 +51,11 @@ fn main() -> io::Result<()> {
         gpu: Vec::new(),
         gpu_histories: Default::default(),
         mem: Default::default(),
+        cpu: Default::default(),
         telemetry: Default::default(),
         ram_hist: Vec::with_capacity(HIST_CAP),
+        cpu_hist: Vec::with_capacity(HIST_CAP),
+        cpu_temp_hist: Vec::with_capacity(HIST_CAP),
         logs: vec!["Loading log...".into()],
         log_scroll: 0,
         log_follow: true,
@@ -69,6 +72,8 @@ fn main() -> io::Result<()> {
         chat_thinking: false,
         last_chat_tps: None,
         chat_scroll: 0,
+        show_api_key: false,
+        api_key: None
     };
 
     enable_raw_mode()?;
@@ -96,6 +101,7 @@ fn spawn_pollers(
         let url = shared_url.lock().unwrap().clone();
         let _ = tx_sys.send(WorkerEvent::Health(strata::fetch_health(&url)));
         let _ = tx_sys.send(WorkerEvent::Mem(strata::read_mem_stats()));
+        let _ = tx_sys.send(WorkerEvent::Cpu(strata::read_cpu_stats()));
         std::thread::sleep(Duration::from_millis(1000));
     });
 
@@ -224,6 +230,11 @@ fn run_loop(
                     }
                     app.mem = m;
                 }
+                WorkerEvent::Cpu(c) => {
+                    push_hist(&mut app.cpu_hist, c.util_pct);
+                    push_hist(&mut app.cpu_temp_hist, c.temp_c);
+                    app.cpu = c;
+                }
                 WorkerEvent::Logs(lines, tel) => {
                     let len = lines.len() as u16;
                     app.logs = lines;
@@ -336,7 +347,8 @@ fn handle_dashboard_key(
         KeyCode::Char('b') if !app.busy => {
             if app.health.online && app.health.loaded {
                 app.busy = true;
-                strata::spawn_benchmark(tx.clone(), app.base_url());
+                let api_key = app.api_key_for_request();
+                strata::spawn_benchmark(tx.clone(), app.base_url(), api_key);
             } else {
                 app.status_ok = false;
                 app.status = "Start a preset first (s) before benchmarking.".into();
@@ -374,7 +386,21 @@ fn handle_monitor_key(app: &mut App, code: KeyCode, tx: &Sender<WorkerEvent>) ->
         }
         KeyCode::Char('b') if !app.busy && app.health.online && app.health.loaded => {
             app.busy = true;
-            strata::spawn_benchmark(tx.clone(), app.base_url());
+            let api_key = app.api_key_for_request();
+            strata::spawn_benchmark(tx.clone(), app.base_url(), api_key);
+        }
+        KeyCode::Char('k') => {
+            app.show_api_key = !app.show_api_key;
+            if app.show_api_key {
+                if app
+                    .api_key
+                    .as_ref()
+                    .is_some_and(|result| result.is_err())
+                {
+                    app.api_key = None;
+                }
+                app.load_api_key();
+            }
         }
         _ => {}
     }
@@ -486,7 +512,14 @@ fn handle_chat_key(
             app.chat_streaming = true;
             app.status_ok = true;
             app.status = "Generating...".into();
-            strata::spawn_chat_stream(tx.clone(), app.base_url(), history, app.chat_thinking);
+            let api_key = app.api_key_for_request();
+            strata::spawn_chat_stream(
+                tx.clone(),
+                app.base_url(),
+                history,
+                app.chat_thinking,
+                api_key,
+            );
         }
         KeyCode::Backspace if modifiers.contains(KeyModifiers::CONTROL) => {
             delete_prev_word(&mut app.input);
