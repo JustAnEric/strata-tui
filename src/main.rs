@@ -10,6 +10,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use std::collections::HashSet;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -49,6 +50,9 @@ fn main() -> io::Result<()> {
         selected: 0,
         health: Default::default(),
         gpu: Vec::new(),
+        disabled_gpus: HashSet::new(),
+        show_gpu_picker: false,
+        gpu_picker_selected: 0,
         gpu_histories: Default::default(),
         mem: Default::default(),
         cpu: Default::default(),
@@ -266,6 +270,11 @@ fn run_loop(
             continue;
         }
 
+        if app.show_gpu_picker {
+            handle_gpu_picker_key(app, key.code);
+            continue;
+        }
+
         match app.tab {
             Tab::Chat => handle_chat_key(app, key.code, key.modifiers, &tx),
             Tab::Monitor => {
@@ -320,28 +329,35 @@ fn handle_dashboard_key(
         KeyCode::Char('C') => cycle_selected(app, "context"),
         KeyCode::Char('K') => cycle_selected(app, "kv"),
         KeyCode::Char('V') => cycle_selected(app, "vision"),
+        KeyCode::Char('g') => {
+            app.gpu_picker_selected = 0;
+            app.show_gpu_picker = true;
+        }
         KeyCode::Char('s') if !app.busy => {
+            let gpu_arg = selected_gpu_arg(app);
             if let Some(name) = app.selected_preset().map(|p| p.name.clone()) {
                 app.busy = true;
-                strata::spawn_strata_action(tx.clone(), "start", name);
+                strata::spawn_strata_action(tx.clone(), "start", name, gpu_arg);
             }
         }
         KeyCode::Char('x') if !app.busy => {
             if let Some(name) = app.selected_preset().map(|p| p.name.clone()) {
                 app.busy = true;
-                strata::spawn_strata_action(tx.clone(), "stop", name);
+                strata::spawn_strata_action(tx.clone(), "stop", name, None);
             }
         }
         KeyCode::Char('r') if !app.busy => {
+            let gpu_arg = selected_gpu_arg(app);
             if let Some(name) = app.selected_preset().map(|p| p.name.clone()) {
                 app.busy = true;
-                strata::spawn_strata_action(tx.clone(), "restart", name);
+                strata::spawn_strata_action(tx.clone(), "restart", name, gpu_arg);
             }
         }
         KeyCode::Char('t') if !app.busy => {
+            let gpu_arg = selected_gpu_arg(app);
             if let Some(name) = app.selected_preset().map(|p| p.name.clone()) {
                 app.busy = true;
-                strata::spawn_strata_action(tx.clone(), "tune", name);
+                strata::spawn_strata_action(tx.clone(), "tune", name, gpu_arg);
             }
         }
         KeyCode::Char('b') if !app.busy => {
@@ -374,6 +390,66 @@ fn cycle_selected(app: &mut App, field: &str) {
     }
 }
 
+fn selected_gpu_arg(app: &App) -> Option<String> {
+    if app.disabled_gpus.is_empty() {
+        return app.selected_preset().and_then(|p| p.gpus.clone());
+    }
+    let indices: Vec<&str> = app
+        .active_gpus()
+        .into_iter()
+        .filter_map(|g| g.id.split('-').nth(1))
+        .collect();
+    if indices.is_empty() {
+        None
+    } else {
+        Some(indices.join(","))
+    }
+}
+
+fn handle_gpu_picker_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Esc => app.show_gpu_picker = false,
+        KeyCode::Up | KeyCode::Char('k') => {
+            if app.gpu_picker_selected > 0 {
+                app.gpu_picker_selected -= 1;
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.gpu_picker_selected + 1 < app.gpu.len() {
+                app.gpu_picker_selected += 1;
+            }
+        }
+        KeyCode::Char(' ') => {
+            if let Some(g) = app.gpu.get(app.gpu_picker_selected) {
+                let id = g.id.clone();
+                if !app.disabled_gpus.remove(&id) {
+                    app.disabled_gpus.insert(id);
+                }
+            }
+        }
+        KeyCode::Enter => {
+            let gpu_arg = selected_gpu_arg(app);
+            if let Some(p) = app.presets.get_mut(app.selected) {
+                match strata::save_preset_gpus(p, gpu_arg.clone()) {
+                    Ok(()) => {
+                        app.status_ok = true;
+                        app.status = match gpu_arg {
+                            Some(g) => format!("Selected GPUs saved: --gpu {g} (press r to apply)."),
+                            None => "Selected GPUs reset to auto.".into(),
+                        };
+                    }
+                    Err(e) => {
+                        app.status_ok = false;
+                        app.status = e;
+                    }
+                }
+            }
+            app.show_gpu_picker = false;
+        }
+        _ => {}
+    }
+}
+
 fn handle_monitor_key(app: &mut App, code: KeyCode, tx: &Sender<WorkerEvent>) -> bool {
     match code {
         KeyCode::Char('q') => return true,
@@ -383,6 +459,10 @@ fn handle_monitor_key(app: &mut App, code: KeyCode, tx: &Sender<WorkerEvent>) ->
         KeyCode::Char('4') | KeyCode::Char('l') => {
             app.log_follow = true;
             app.tab = Tab::Logs;
+        }
+        KeyCode::Char('g') => {
+            app.gpu_picker_selected = 0;
+            app.show_gpu_picker = true;
         }
         KeyCode::Char('b') if !app.busy && app.health.online && app.health.loaded => {
             app.busy = true;

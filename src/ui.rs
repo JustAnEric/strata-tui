@@ -9,7 +9,7 @@ use ratatui::widgets::{
     RenderDirection, Sparkline, Wrap,
 };
 use ratatui::Frame;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 // Catppuccin Mocha palette (transparent-terminal friendly)
@@ -51,6 +51,9 @@ pub struct App {
     pub selected: usize,
     pub health: Health,
     pub gpu: Vec<GpuStats>,
+    pub disabled_gpus: HashSet<String>,
+    pub show_gpu_picker: bool,
+    pub gpu_picker_selected: usize,
     pub gpu_histories: HashMap<String, GpuHistory>,
     pub mem: MemStats,
     pub cpu: CpuStats,
@@ -95,6 +98,13 @@ impl App {
         self.selected_preset()
             .map(|p| p.base_url())
             .unwrap_or_else(|| "http://127.0.0.1:8080".into())
+    }
+
+    pub fn active_gpus(&self) -> Vec<&GpuStats> {
+        self.gpu
+            .iter()
+            .filter(|g| !self.disabled_gpus.contains(&g.id))
+            .collect()
     }
 
     pub fn load_api_key(&mut self) {
@@ -241,7 +251,13 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
-    let server_h = app.gpu.len().saturating_add(5).clamp(7, u16::MAX as usize) as u16;
+    if app.show_gpu_picker {
+        draw_gpu_picker(f, area, app);
+        return;
+    }
+
+    let active_count = app.active_gpus().len();
+    let server_h = active_count.saturating_add(5).clamp(7, u16::MAX as usize) as u16;
 
     if area.width < 92 {
         let preset_h = (app.presets.len().clamp(1, 5) + 2) as u16;
@@ -365,14 +381,15 @@ fn draw_server_info(f: &mut Frame, area: Rect, app: &App) {
         ]),
     ];
 
+    let active = app.active_gpus();
     let continuation_indent = "\u{00a0}".repeat(10);
-    if app.gpu.is_empty() {
+    if active.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("gpu       ", Style::default().fg(DIM)),
-            Span::styled("no GPU detected", Style::default().fg(TEAL)),
+            Span::styled("none selected (press g)", Style::default().fg(TEAL)),
         ]));
     } else {
-        for (index, gpu) in app.gpu.iter().enumerate() {
+        for (index, gpu) in active.iter().enumerate() {
             let temp = gpu
                 .temp_c
                 .map(|t| format!("{t}°C"))
@@ -424,8 +441,9 @@ fn draw_telemetry(f: &mut Frame, area: Rect, app: &App) {
         ])
         .split(inner);
 
-    let used_mib: u64 = app.gpu.iter().map(|g| g.mem_used_mib).sum();
-    let total_mib: u64 = app.gpu.iter().map(|g| g.mem_total_mib).sum();
+    let active = app.active_gpus();
+    let used_mib: u64 = active.iter().map(|g| g.mem_used_mib).sum();
+    let total_mib: u64 = active.iter().map(|g| g.mem_total_mib).sum();
     let (vram_ratio, vram_text) = if total_mib > 0 {
         let r = (used_mib as f64 / total_mib as f64).clamp(0.0, 1.0);
         (
@@ -550,7 +568,13 @@ fn draw_benchmark(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
-    let gpu_height = app.gpu.len().saturating_mul(5).clamp(5, u16::MAX as usize) as u16;
+    if app.show_gpu_picker {
+        draw_gpu_picker(f, area, app);
+        return;
+    }
+
+    let active = app.active_gpus();
+    let gpu_height = active.len().saturating_mul(5).clamp(5, u16::MAX as usize) as u16;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -646,18 +670,18 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         rows[0],
     );
 
-    if app.gpu.is_empty() {
+    if active.is_empty() {
         f.render_widget(
-            Paragraph::new("No GPU detected").block(rounded_block("GPU Telemetry")),
+            Paragraph::new("No GPU selected (press g)").block(rounded_block("GPU Telemetry")),
             rows[1],
         );
     } else {
         let gpu_rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints(vec![Constraint::Length(5); app.gpu.len()])
+            .constraints(vec![Constraint::Length(5); active.len()])
             .split(rows[1]);
 
-        for (gpu, row) in app.gpu.iter().zip(gpu_rows.iter()) {
+        for (gpu, row) in active.iter().zip(gpu_rows.iter()) {
             let charts = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -671,7 +695,10 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
             let history = app.gpu_histories.get(&gpu.id);
             let util_history = history.map(|h| h.util.as_slice()).unwrap_or(&[]);
             let vram_history = history.map(|h| h.vram_pct.as_slice()).unwrap_or(&[]);
-            let vram_pct = (gpu.mem_used_mib * 100).checked_div(gpu.mem_total_mib);
+            let vram_pct = gpu
+                .mem_used_mib
+                .checked_mul(100)
+                .and_then(|v| v.checked_div(gpu.mem_total_mib));
             let vram_label = vram_pct
                 .map(|pct| format!("{pct}%"))
                 .unwrap_or_else(|| "n/a".into());
@@ -740,8 +767,46 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         cpu_charts[1],
     );
 
-    let ram_pct = (app.mem.used_mib * 100)
-        .checked_div(app.mem.total_mib)
+    let cpu_charts = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[2]);
+    let cpu_util_title = format!("CPU Util ({}%)", app.cpu.util_pct);
+    let cpu_util_block = rounded_block(&cpu_util_title);
+    let cpu_util_data = right_aligned_history(
+        &app.cpu_hist,
+        cpu_util_block.inner(cpu_charts[0]).width as usize,
+    );
+    let cpu_temp_title = format!("CPU Temp ({}°C)", app.cpu.temp_c);
+    let cpu_temp_block = rounded_block(&cpu_temp_title);
+    let cpu_temp_data = right_aligned_history(
+        &app.cpu_temp_hist,
+        cpu_temp_block.inner(cpu_charts[1]).width as usize,
+    );
+    f.render_widget(
+        Sparkline::default()
+            .block(cpu_util_block)
+            .data(cpu_util_data)
+            .max(100)
+            .direction(RenderDirection::RightToLeft)
+            .style(Style::default().fg(BLUE)),
+        cpu_charts[0],
+    );
+    f.render_widget(
+        Sparkline::default()
+            .block(cpu_temp_block)
+            .data(cpu_temp_data)
+            .max(120)
+            .direction(RenderDirection::RightToLeft)
+            .style(Style::default().fg(PEACH)),
+        cpu_charts[1],
+    );
+
+    let ram_pct = app
+        .mem
+        .used_mib
+        .checked_mul(100)
+        .and_then(|v| v.checked_div(app.mem.total_mib))
         .unwrap_or(0);
     f.render_widget(
         Sparkline::default()
@@ -977,55 +1042,122 @@ fn draw_logs(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+fn draw_gpu_picker(f: &mut Frame, area: Rect, app: &App) {
+    let items: Vec<ListItem> = if app.gpu.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No GPUs detected.",
+            Style::default().fg(DIM),
+        ))]
+    } else {
+        app.gpu
+            .iter()
+            .map(|g| {
+                let enabled = !app.disabled_gpus.contains(&g.id);
+                let mark = if enabled { "[x] " } else { "[ ] " };
+                let vram = if g.mem_total_mib > 0 {
+                    format!("{} MiB", g.mem_total_mib)
+                } else {
+                    "n/a".into()
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        mark,
+                        Style::default().fg(if enabled { GREEN } else { DIM }),
+                    ),
+                    Span::styled(
+                        format!("{}  ", g.id),
+                        Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(&g.name, Style::default().fg(TEXT)),
+                    Span::styled(format!("  ({vram})"), Style::default().fg(SUBTEXT)),
+                ]))
+            })
+            .collect()
+    };
+
+    let list = List::new(items)
+        .block(rounded_block("Select GPUs  (Space toggle · Enter save · Esc close)"))
+        .highlight_style(
+            Style::default()
+                .bg(SURFACE)
+                .fg(MAUVE)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+
+    let mut state = ListState::default();
+    if !app.gpu.is_empty() {
+        state.select(Some(app.gpu_picker_selected));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let status_color = if app.status_ok { GREEN } else { RED };
     let mut keys: Vec<Span> = Vec::new();
-    match app.tab {
-        Tab::Dashboard => {
-            for (k, l) in [
-                ("s", "start"),
-                ("x", "stop"),
-                ("r", "restart"),
-                ("t", "tune"),
-                ("b", "bench"),
-                ("c", "chat"),
-                ("m", "mon"),
-                ("q", "quit"),
-            ] {
-                keys.extend(keycap(k, l));
-            }
+    if app.show_gpu_picker {
+        for (k, l) in [
+            ("j/k", "move"),
+            ("Space", "toggle"),
+            ("Enter", "save"),
+            ("Esc", "close"),
+        ] {
+            keys.extend(keycap(k, l));
         }
-        Tab::Chat if app.show_sessions => {
-            for (k, l) in [
-                ("j/k", "move"),
-                ("Enter", "open"),
-                ("d", "delete"),
-                ("n", "new"),
-                ("Esc", "back"),
-            ] {
-                keys.extend(keycap(k, l));
+    } else {
+        match app.tab {
+            Tab::Dashboard => {
+                for (k, l) in [
+                    ("s", "start"),
+                    ("x", "stop"),
+                    ("r", "restart"),
+                    ("t", "tune"),
+                    ("b", "bench"),
+                    ("g", "gpus"),
+                    ("c", "chat"),
+                    ("q", "quit"),
+                ] {
+                    keys.extend(keycap(k, l));
+                }
             }
-        }
-        Tab::Chat => {
-            for (k, l) in [
-                ("Enter", "send"),
-                ("^N", "new"),
-                ("^O", "chats"),
-                ("^T", "think"),
-                ("^L", "clear"),
-                ("Esc", "back"),
-            ] {
-                keys.extend(keycap(k, l));
+            Tab::Chat if app.show_sessions => {
+                for (k, l) in [
+                    ("j/k", "move"),
+                    ("Enter", "open"),
+                    ("d", "delete"),
+                    ("n", "new"),
+                    ("Esc", "back"),
+                ] {
+                    keys.extend(keycap(k, l));
+                }
             }
-        }
-        Tab::Monitor => {
-            for (k, l) in [("k", "api key"), ("b", "bench"), ("l", "logs"), ("c", "chat"), ("q", "quit")] {
-                keys.extend(keycap(k, l));
+            Tab::Chat => {
+                for (k, l) in [
+                    ("Enter", "send"),
+                    ("^N", "new"),
+                    ("^O", "chats"),
+                    ("^T", "think"),
+                    ("^L", "clear"),
+                    ("Esc", "back"),
+                ] {
+                    keys.extend(keycap(k, l));
+                }
             }
-        }
-        Tab::Logs => {
-            for (k, l) in [("j/k", "scroll"), ("G", "follow"), ("Esc", "back"), ("q", "quit")] {
-                keys.extend(keycap(k, l));
+            Tab::Monitor => {
+                for (k, l) in [
+                    ("g", "gpus"),
+                    ("k", "api key"), ("b", "bench"),
+                    ("l", "logs"),
+                    ("c", "chat"),
+                    ("q", "quit"),
+                ] {
+                    keys.extend(keycap(k, l));
+                }
+            }
+            Tab::Logs => {
+                for (k, l) in [("j/k", "scroll"), ("G", "follow"), ("Esc", "back"), ("q", "quit")] {
+                    keys.extend(keycap(k, l));
+                }
             }
         }
     }
