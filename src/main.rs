@@ -48,7 +48,7 @@ fn main() -> io::Result<()> {
         presets,
         selected: 0,
         health: Default::default(),
-        gpu: None,
+        gpu: Vec::new(),
         mem: Default::default(),
         telemetry: Default::default(),
         gpu_hist: Vec::with_capacity(HIST_CAP),
@@ -102,7 +102,7 @@ fn spawn_pollers(
 
     let tx_gpu = tx.clone();
     std::thread::spawn(move || loop {
-        let _ = tx_gpu.send(WorkerEvent::Gpu(strata::read_gpu_stats()));
+        let _ = tx_gpu.send(WorkerEvent::Gpu(strata::read_multi_gpu_stats()));
         std::thread::sleep(Duration::from_millis(1500));
     });
 
@@ -202,20 +202,21 @@ fn run_loop(
                 }
                 WorkerEvent::Health(h) => app.health = h,
                 WorkerEvent::Gpu(g) => {
-                    if let Some(ref stats) = g {
-                        push_hist(&mut app.gpu_hist, stats.util_pct as u64);
-                        if stats.mem_total_mib > 0 {
-                            push_hist(
-                                &mut app.vram_hist,
-                                stats.mem_used_mib * 100 / stats.mem_total_mib,
-                            );
+                    if !g.is_empty() {
+                        let max_util = g.iter().map(|s| s.util_pct as u64).max().unwrap_or(0);
+                        push_hist(&mut app.gpu_hist, max_util);
+
+                        let used_mib: u64 = g.iter().map(|s| s.mem_used_mib).sum();
+                        let total_mib: u64 = g.iter().map(|s| s.mem_total_mib).sum();
+                        if let Some(pct) = (used_mib * 100).checked_div(total_mib) {
+                            push_hist(&mut app.vram_hist, pct);
                         }
                     }
                     app.gpu = g;
                 }
                 WorkerEvent::Mem(m) => {
-                    if m.total_mib > 0 {
-                        push_hist(&mut app.ram_hist, m.used_mib * 100 / m.total_mib);
+                    if let Some(pct) = (m.used_mib * 100).checked_div(m.total_mib) {
+                        push_hist(&mut app.ram_hist, pct);
                     }
                     app.mem = m;
                 }
@@ -367,11 +368,9 @@ fn handle_monitor_key(app: &mut App, code: KeyCode, tx: &Sender<WorkerEvent>) ->
             app.log_follow = true;
             app.tab = Tab::Logs;
         }
-        KeyCode::Char('b') if !app.busy => {
-            if app.health.online && app.health.loaded {
-                app.busy = true;
-                strata::spawn_benchmark(tx.clone(), app.base_url());
-            }
+        KeyCode::Char('b') if !app.busy && app.health.online && app.health.loaded => {
+            app.busy = true;
+            strata::spawn_benchmark(tx.clone(), app.base_url());
         }
         _ => {}
     }

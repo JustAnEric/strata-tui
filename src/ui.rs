@@ -48,7 +48,7 @@ pub struct App {
     pub presets: Vec<Preset>,
     pub selected: usize,
     pub health: Health,
-    pub gpu: Option<GpuStats>,
+    pub gpu: Vec<GpuStats>,
     pub mem: MemStats,
     pub telemetry: EngineTelemetry,
     pub gpu_hist: Vec<u64>,
@@ -187,13 +187,15 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
+    let server_h = app.gpu.len().saturating_add(5).clamp(7, u16::MAX as usize) as u16;
+
     if area.width < 92 {
-        let preset_h = (app.presets.len().max(1).min(5) + 2) as u16;
+        let preset_h = (app.presets.len().clamp(1, 5) + 2) as u16;
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(preset_h),
-                Constraint::Length(7),
+                Constraint::Length(server_h),
                 Constraint::Length(8),
                 Constraint::Length(5),
                 Constraint::Min(0),
@@ -215,7 +217,7 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &App) {
         let right = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(7),
+                Constraint::Length(server_h),
                 Constraint::Length(8),
                 Constraint::Length(5),
                 Constraint::Min(0),
@@ -294,24 +296,7 @@ fn draw_server_info(f: &mut Frame, area: Rect, app: &App) {
         })
         .unwrap_or_default();
 
-    let gpu_line = match &app.gpu {
-        Some(g) => {
-            let temp = g
-                .temp_c
-                .map(|t| format!("{t}°C"))
-                .unwrap_or_else(|| "—".into());
-            format!(
-                "{} · {temp} · {:.0}W · {}% · {} MHz",
-                g.name.replace("NVIDIA GeForce ", ""),
-                g.power_w,
-                g.util_pct,
-                g.sm_mhz
-            )
-        }
-        None => "no NVIDIA GPU detected".into(),
-    };
-
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled("endpoint  ", Style::default().fg(DIM)),
             Span::styled(format!("{}/v1", app.base_url()), Style::default().fg(BLUE)),
@@ -324,11 +309,44 @@ fn draw_server_info(f: &mut Frame, area: Rect, app: &App) {
             Span::styled("flags     ", Style::default().fg(DIM)),
             Span::styled(preset_flags, Style::default().fg(SUBTEXT)),
         ]),
-        Line::from(vec![
-            Span::styled("gpu       ", Style::default().fg(DIM)),
-            Span::styled(gpu_line, Style::default().fg(TEAL)),
-        ]),
     ];
+
+    let continuation_indent = "\u{00a0}".repeat(10);
+    if app.gpu.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("gpu       ", Style::default().fg(DIM)),
+            Span::styled("no GPU detected", Style::default().fg(TEAL)),
+        ]));
+    } else {
+        for (index, gpu) in app.gpu.iter().enumerate() {
+            let temp = gpu
+                .temp_c
+                .map(|t| format!("{t}°C"))
+                .unwrap_or_else(|| "—".into());
+            let short_name = if gpu.vendor == "nvidia" {
+                gpu.name.replace("NVIDIA GeForce ", "")
+            } else if gpu.vendor == "amd" {
+                gpu.name.replace("AMD Radeon ", "")
+            } else {
+                gpu.name.clone()
+            };
+            let label = if index == 0 {
+                "gpu       "
+            } else {
+                continuation_indent.as_str()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(label, Style::default().fg(DIM)),
+                Span::styled(
+                    format!(
+                        "{short_name} · {temp} · {:.0}W · {}% · {} MHz",
+                        gpu.power_w, gpu.util_pct, gpu.sm_mhz
+                    ),
+                    Style::default().fg(TEAL),
+                ),
+            ]));
+        }
+    }
 
     f.render_widget(
         Paragraph::new(lines)
@@ -352,20 +370,21 @@ fn draw_telemetry(f: &mut Frame, area: Rect, app: &App) {
         ])
         .split(inner);
 
-    let (vram_ratio, vram_text) = match &app.gpu {
-        Some(g) if g.mem_total_mib > 0 => {
-            let r = (g.mem_used_mib as f64 / g.mem_total_mib as f64).clamp(0.0, 1.0);
-            (
-                r,
-                format!(
-                    "{} / {} MiB  ({:.0}%)",
-                    g.mem_used_mib,
-                    g.mem_total_mib,
-                    r * 100.0
-                ),
-            )
-        }
-        _ => (0.0, "n/a".into()),
+    let used_mib: u64 = app.gpu.iter().map(|g| g.mem_used_mib).sum();
+    let total_mib: u64 = app.gpu.iter().map(|g| g.mem_total_mib).sum();
+    let (vram_ratio, vram_text) = if total_mib > 0 {
+        let r = (used_mib as f64 / total_mib as f64).clamp(0.0, 1.0);
+        (
+            r,
+            format!(
+                "{} / {} MiB  ({:.0}%)",
+                used_mib,
+                total_mib,
+                r * 100.0
+            ),
+        )
+    } else {
+        (0.0, "n/a".into())
     };
     render_metric_row(f, rows[0], "VRAM", &vram_text, vram_ratio, MAUVE);
 
@@ -573,7 +592,7 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         rows[0],
     );
 
-    let gpu_cur = app.gpu.as_ref().map(|g| g.util_pct).unwrap_or(0);
+    let gpu_cur = app.gpu.iter().map(|g| g.util_pct as u64).max().unwrap_or(0);
     f.render_widget(
         Sparkline::default()
             .block(rounded_block(&format!("GPU Util ({gpu_cur}%)")))
@@ -583,12 +602,9 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         rows[1],
     );
 
-    let vram_pct = app
-        .gpu
-        .as_ref()
-        .filter(|g| g.mem_total_mib > 0)
-        .map(|g| g.mem_used_mib * 100 / g.mem_total_mib)
-        .unwrap_or(0);
+    let spark_used: u64 = app.gpu.iter().map(|g| g.mem_used_mib).sum();
+    let spark_total: u64 = app.gpu.iter().map(|g| g.mem_total_mib).sum();
+    let vram_pct = (spark_used * 100).checked_div(spark_total).unwrap_or(0);
     f.render_widget(
         Sparkline::default()
             .block(rounded_block(&format!("VRAM ({vram_pct}%)")))
@@ -598,11 +614,9 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         rows[2],
     );
 
-    let ram_pct = if app.mem.total_mib > 0 {
-        app.mem.used_mib * 100 / app.mem.total_mib
-    } else {
-        0
-    };
+    let ram_pct = (app.mem.used_mib * 100)
+        .checked_div(app.mem.total_mib)
+        .unwrap_or(0);
     f.render_widget(
         Sparkline::default()
             .block(rounded_block(&format!("RAM ({ram_pct}%)")))
