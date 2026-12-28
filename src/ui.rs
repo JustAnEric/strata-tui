@@ -6,9 +6,10 @@ use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, LineGauge, List, ListItem, ListState, Padding, Paragraph,
-    Sparkline, Wrap,
+    RenderDirection, Sparkline, Wrap,
 };
 use ratatui::Frame;
+use std::collections::HashMap;
 
 // Catppuccin Mocha palette (transparent-terminal friendly)
 const TEXT: Color = Color::Rgb(205, 214, 244);
@@ -49,10 +50,9 @@ pub struct App {
     pub selected: usize,
     pub health: Health,
     pub gpu: Vec<GpuStats>,
+    pub gpu_histories: HashMap<String, GpuHistory>,
     pub mem: MemStats,
     pub telemetry: EngineTelemetry,
-    pub gpu_hist: Vec<u64>,
-    pub vram_hist: Vec<u64>,
     pub ram_hist: Vec<u64>,
     pub logs: Vec<String>,
     pub log_scroll: u16,
@@ -71,6 +71,12 @@ pub struct App {
     pub chat_thinking: bool,
     pub last_chat_tps: Option<f64>,
     pub chat_scroll: u16,
+}
+
+#[derive(Default)]
+pub struct GpuHistory {
+    pub util: Vec<u64>,
+    pub vram_pct: Vec<u64>,
 }
 
 impl App {
@@ -496,12 +502,12 @@ fn draw_benchmark(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
+    let gpu_height = app.gpu.len().saturating_mul(5).clamp(5, u16::MAX as usize) as u16;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(8),
-            Constraint::Length(5),
-            Constraint::Length(5),
+            Constraint::Length(gpu_height),
             Constraint::Length(5),
             Constraint::Length(8),
             Constraint::Min(0),
@@ -592,27 +598,62 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         rows[0],
     );
 
-    let gpu_cur = app.gpu.iter().map(|g| g.util_pct as u64).max().unwrap_or(0);
-    f.render_widget(
-        Sparkline::default()
-            .block(rounded_block(&format!("GPU Util ({gpu_cur}%)")))
-            .data(&app.gpu_hist)
-            .max(100)
-            .style(Style::default().fg(GREEN)),
-        rows[1],
-    );
+    if app.gpu.is_empty() {
+        f.render_widget(
+            Paragraph::new("No GPU detected").block(rounded_block("GPU Telemetry")),
+            rows[1],
+        );
+    } else {
+        let gpu_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(vec![Constraint::Length(5); app.gpu.len()])
+            .split(rows[1]);
 
-    let spark_used: u64 = app.gpu.iter().map(|g| g.mem_used_mib).sum();
-    let spark_total: u64 = app.gpu.iter().map(|g| g.mem_total_mib).sum();
-    let vram_pct = (spark_used * 100).checked_div(spark_total).unwrap_or(0);
-    f.render_widget(
-        Sparkline::default()
-            .block(rounded_block(&format!("VRAM ({vram_pct}%)")))
-            .data(&app.vram_hist)
-            .max(100)
-            .style(Style::default().fg(MAUVE)),
-        rows[2],
-    );
+        for (gpu, row) in app.gpu.iter().zip(gpu_rows.iter()) {
+            let charts = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(*row);
+            let display_name = gpu
+                .name
+                .strip_prefix("NVIDIA GeForce ")
+                .unwrap_or(&gpu.name);
+            let history = app.gpu_histories.get(&gpu.id);
+            let util_history = history.map(|h| h.util.as_slice()).unwrap_or(&[]);
+            let vram_history = history.map(|h| h.vram_pct.as_slice()).unwrap_or(&[]);
+            let vram_pct = (gpu.mem_used_mib * 100).checked_div(gpu.mem_total_mib);
+            let vram_label = vram_pct
+                .map(|pct| format!("{pct}%"))
+                .unwrap_or_else(|| "n/a".into());
+            let util_title = format!("{display_name} Util ({}%)", gpu.util_pct);
+            let util_block = rounded_block(&util_title);
+            let util_data =
+                right_aligned_history(util_history, util_block.inner(charts[0]).width as usize);
+            let vram_title = format!("{display_name} VRAM ({vram_label})");
+            let vram_block = rounded_block(&vram_title);
+            let vram_data =
+                right_aligned_history(vram_history, vram_block.inner(charts[1]).width as usize);
+
+            f.render_widget(
+                Sparkline::default()
+                    .block(util_block)
+                    .data(util_data)
+                    .max(100)
+                    .direction(RenderDirection::RightToLeft)
+                    .style(Style::default().fg(GREEN)),
+                charts[0],
+            );
+            f.render_widget(
+                Sparkline::default()
+                    .block(vram_block)
+                    .data(vram_data)
+                    .max(100)
+                    .direction(RenderDirection::RightToLeft)
+                    .style(Style::default().fg(MAUVE)),
+                charts[1],
+            );
+        }
+    }
 
     let ram_pct = (app.mem.used_mib * 100)
         .checked_div(app.mem.total_mib)
@@ -623,7 +664,7 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
             .data(&app.ram_hist)
             .max(100)
             .style(Style::default().fg(BLUE)),
-        rows[3],
+        rows[2],
     );
 
     let connect_lines = vec![
@@ -649,8 +690,33 @@ fn draw_monitor(f: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(connect_lines)
             .block(rounded_block("Endpoints & Connect"))
             .wrap(Wrap { trim: true }),
-        rows[4],
+        rows[3],
     );
+}
+
+fn right_aligned_history(history: &[u64], width: usize) -> Vec<Option<u64>> {
+    let mut data: Vec<Option<u64>> = history
+        .iter()
+        .rev()
+        .take(width)
+        .copied()
+        .map(Some)
+        .collect();
+    data.resize(width, None);
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::right_aligned_history;
+
+    #[test]
+    fn right_aligns_newest_samples_without_filling_missing_history() {
+        assert_eq!(
+            right_aligned_history(&[10, 20], 4),
+            vec![Some(20), Some(10), None, None]
+        );
+    }
 }
 
 fn draw_chat(f: &mut Frame, area: Rect, app: &App) {

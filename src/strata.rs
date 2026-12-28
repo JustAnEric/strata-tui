@@ -65,6 +65,7 @@ pub struct Health {
 
 #[derive(Clone, Debug, Default)]
 pub struct GpuStats {
+    pub id: String,
     pub name: String,
     pub mem_used_mib: u64,
     pub mem_total_mib: u64,
@@ -261,7 +262,7 @@ pub fn read_mem_stats() -> MemStats {
 pub fn read_nvidia_gpu_stats() -> Vec<GpuStats> {
     let Ok(out) = Command::new("nvidia-smi")
         .args([
-            "--query-gpu=name,memory.used,memory.total,power.draw,temperature.gpu,utilization.gpu,clocks.sm",
+            "--query-gpu=index,name,memory.used,memory.total,power.draw,temperature.gpu,utilization.gpu,clocks.sm",
             "--format=csv,noheader,nounits",
         ])
         .stderr(Stdio::null())
@@ -276,17 +277,18 @@ pub fn read_nvidia_gpu_stats() -> Vec<GpuStats> {
         .lines()
         .filter_map(|line| {
             let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-            if parts.len() < 7 {
+            if parts.len() < 8 {
                 return None;
             }
             Some(GpuStats {
-                name: parts[0].to_string(),
-                mem_used_mib: parts[1].parse::<f64>().unwrap_or(0.0) as u64,
-                mem_total_mib: parts[2].parse::<f64>().unwrap_or(0.0) as u64,
-                power_w: parts[3].parse::<f32>().unwrap_or(0.0),
-                temp_c: parts[4].parse::<u32>().ok(),
-                util_pct: parts[5].parse::<u32>().unwrap_or(0),
-                sm_mhz: parts[6].parse::<u32>().unwrap_or(0),
+                id: format!("nvidia-{}", parts[0]),
+                name: parts[1].to_string(),
+                mem_used_mib: parts[2].parse::<f64>().unwrap_or(0.0) as u64,
+                mem_total_mib: parts[3].parse::<f64>().unwrap_or(0.0) as u64,
+                power_w: parts[4].parse::<f32>().unwrap_or(0.0),
+                temp_c: parts[5].parse::<u32>().ok(),
+                util_pct: parts[6].parse::<u32>().unwrap_or(0),
+                sm_mhz: parts[7].parse::<u32>().unwrap_or(0),
                 vendor: "nvidia".to_string(),
             })
         })
@@ -381,6 +383,7 @@ fn read_amd_gpus() -> Vec<GpuStats> {
                 .unwrap_or(0) as u32;
 
             GpuStats {
+                id: format!("amd-{idx}"),
                 name,
                 mem_used_mib,
                 mem_total_mib,

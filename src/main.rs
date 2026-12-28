@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use strata::{load_presets, WorkerEvent};
-use ui::{App, Tab};
+use ui::{App, GpuHistory, Tab};
 
 const HIST_CAP: usize = 80;
 
@@ -49,10 +49,9 @@ fn main() -> io::Result<()> {
         selected: 0,
         health: Default::default(),
         gpu: Vec::new(),
+        gpu_histories: Default::default(),
         mem: Default::default(),
         telemetry: Default::default(),
-        gpu_hist: Vec::with_capacity(HIST_CAP),
-        vram_hist: Vec::with_capacity(HIST_CAP),
         ram_hist: Vec::with_capacity(HIST_CAP),
         logs: vec!["Loading log...".into()],
         log_scroll: 0,
@@ -202,14 +201,19 @@ fn run_loop(
                 }
                 WorkerEvent::Health(h) => app.health = h,
                 WorkerEvent::Gpu(g) => {
-                    if !g.is_empty() {
-                        let max_util = g.iter().map(|s| s.util_pct as u64).max().unwrap_or(0);
-                        push_hist(&mut app.gpu_hist, max_util);
+                    for stats in &g {
+                        let history = app
+                            .gpu_histories
+                            .entry(stats.id.clone())
+                            .or_insert_with(GpuHistory::default);
+                        push_hist(&mut history.util, stats.util_pct as u64);
 
-                        let used_mib: u64 = g.iter().map(|s| s.mem_used_mib).sum();
-                        let total_mib: u64 = g.iter().map(|s| s.mem_total_mib).sum();
-                        if let Some(pct) = (used_mib * 100).checked_div(total_mib) {
-                            push_hist(&mut app.vram_hist, pct);
+                        if let Some(pct) = stats
+                            .mem_used_mib
+                            .checked_mul(100)
+                            .and_then(|used| used.checked_div(stats.mem_total_mib))
+                        {
+                            push_hist(&mut history.vram_pct, pct);
                         }
                     }
                     app.gpu = g;
